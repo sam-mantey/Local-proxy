@@ -1,0 +1,8 @@
+build/bin/
+dist/
+frontend/node_modules/
+frontend/dist/
+frontend/src/wailsjs/
+*.db
+frontend/package.json.md5
+frontend/tsconfig.tsbuildinfo

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "LightProxy",
+  "outputfilename": "lightproxy",
+  "frontend:install": "npm install",
+  "frontend:build": "npm run build",
+  "frontend:dev:watcher": "npm run dev",
+  "frontend:dev:serverUrl": "auto",
+  "wailsjsdir": "./frontend/src",
+  "author": {
+    "name": "LightProxy contributors"
+  },
+  "info": {
+    "companyName": "LightProxy",
+    "productName": "LightProxy",
+    "productVersion": "0.4.0",
+    "comments": "Lightweight intercepting proxy for authorised security testing"
+  }
+}

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LightProxy
+GenericName=Intercepting HTTP Proxy
+Comment=Intercept, inspect and replay HTTP/HTTPS traffic for authorised security testing
+Exec=lightproxy
+Icon=lightproxy
+Terminal=false
+Categories=Network;Security;Development;
+Keywords=proxy;http;https;intercept;pentest;burp;repeater;mcp;
+StartupWMClass=lightproxy
