@@ -280,7 +280,8 @@ function addPart(raw: string, p: ParsedMessage, edit: ParamEdit): string {
 const TOKEN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/
 
 function checkHeader(name: string, value: string) {
-  if (!TOKEN.test(name)) throw new EditError('Header names cannot contain spaces, colons or other separators.')
+  // A leading colon is allowed for HTTP/2 pseudo-headers (":authority").
+  if (!TOKEN.test(name.startsWith(':') ? name.slice(1) : name)) throw new EditError('Header names cannot contain spaces, colons or other separators.')
   if (/[\r\n]/.test(value)) throw new EditError('Header values cannot contain line breaks; use the Raw editor to insert them.')
 }
 
@@ -321,7 +322,8 @@ export function setAttr(raw: string, kind: Kind, attr: Attr, value: string): str
   const p = parseMessage(raw, kind)
   if (/[\r\n]/.test(value)) throw new EditError('Line breaks are not allowed here.')
   if (attr === 'host') {
-    const h = header(p, 'host')
+    // HTTP/2 names the target in :authority; edit that rather than adding a Host header.
+    const h = header(p, 'host') ?? header(p, ':authority')
     return h ? setHeader(raw, kind, h.index, h.name, value) : addHeader(raw, kind, 'Host', value)
   }
   if (attr !== 'reason' && /\s/.test(value)) throw new EditError('Spaces are not allowed here.')

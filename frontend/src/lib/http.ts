@@ -50,7 +50,8 @@ export function highlightHttp(raw: string): Tok[] {
         out.push({ t: m[1], c: 'h-proto' }, { t: ' ' }, { t: m[2], c: 'h-status ' + statusClass(code) }, { t: m[3], c: 'h-reason' })
       } else out.push({ t: l })
     } else {
-      const idx = l.indexOf(':')
+      // HTTP/2 pseudo-headers (":authority: x") start with a colon.
+      const idx = l.indexOf(':', l.startsWith(':') ? 1 : 0)
       if (idx > 0) out.push({ t: l.slice(0, idx), c: 'h-hname' }, { t: ':', c: 'h-punct' }, { t: l.slice(idx + 1), c: 'h-hval' })
       else out.push({ t: l })
     }
@@ -133,11 +134,15 @@ export function toCurl(f: FlowDetail): string {
   const lines = head.split(/\r?\n/)
   const [method] = lines[0].split(' ')
   const parts = ['curl', '-i', '-s', '-k']
+  // Ask for the HTTP version the client used, so the replay is comparable.
+  const proto = f.clientProto || protoOfRaw(f.request.raw)
+  if (proto === 'HTTP/2') parts.push('--http2')
+  else if (proto === 'HTTP/1.0') parts.push('--http1.0')
   if (method !== 'GET' || body) parts.push('-X', method)
   parts.push(shq(f.url))
   for (const l of lines.slice(1)) {
     const i = l.indexOf(':')
-    if (i <= 0) continue
+    if (i <= 0) continue // includes HTTP/2 pseudo-headers (":authority"), which curl derives from the URL
     const name = l.slice(0, i).trim()
     if (/^(host|content-length|connection)$/i.test(name)) continue
     parts.push('-H', shq(`${name}: ${l.slice(i + 1).trim()}`))
@@ -185,12 +190,35 @@ export function lineDiff(a: string, b: string, cap = 4000): DiffLine[] {
   return out
 }
 
-/** Parse "Host" and scheme defaults from a raw request for Repeater targets. */
+/** Parse "Host" (or HTTP/2 ":authority") and scheme defaults from a raw request for Repeater targets. */
 export function targetFromRaw(raw: string, tls: boolean): { host: string; port: number } | null {
-  const m = raw.match(/^host:\s*(.+)$/im)
+  const m = raw.match(/^host:\s*(.+)$/im) ?? raw.match(/^:authority:\s*(.+)$/im)
   if (!m) return null
   const hv = m[1].trim()
   const mm = hv.match(/^\[?([^\]]+?)\]?(?::(\d+))?$/)
   if (!mm) return null
   return { host: mm[1], port: mm[2] ? parseInt(mm[2], 10) : tls ? 443 : 80 }
+}
+
+/** Canonical spelling of an HTTP version ("HTTP/2.0" → "HTTP/2"), as the backend records it. */
+export function normProto(p: string | null | undefined): string {
+  const t = (p ?? '').trim()
+  const u = t.toUpperCase()
+  if (u === 'HTTP/2.0') return 'HTTP/2'
+  if (u === 'HTTP/3.0') return 'HTTP/3'
+  return /^HTTP\/[\d.]+$/.test(u) ? u : t
+}
+
+/** The version in a raw message's start line ('' if there is none). */
+export function protoOfRaw(raw: string | null | undefined): string {
+  if (!raw) return ''
+  const nl = raw.indexOf('\n')
+  const line = (nl < 0 ? raw : raw.slice(0, nl)).replace(/\r$/, '')
+  const m = line.match(/^(HTTP\/\S+)\s/i) ?? line.match(/\s(HTTP\/\S+)$/i)
+  return m ? normProto(m[1]) : ''
+}
+
+/** The version LightProxy sends a request with: its upstream connections are HTTP/1.1, so HTTP/2 is translated. */
+export function willSendAs(proto: string): string {
+  return proto === 'HTTP/2' || proto === 'HTTP/3' ? 'HTTP/1.1' : proto
 }

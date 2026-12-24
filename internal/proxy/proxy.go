@@ -45,6 +45,16 @@ type Exchange struct {
 	// proxy listener that accepted it.
 	RemoteIP     string
 	ListenerPort int
+	// ClientProto is the HTTP version of the client → LightProxy
+	// connection, as negotiated (ALPN "h2" → "HTTP/2") or, for HTTP/1.x, as
+	// written in the client's request line. It is captured before any hook
+	// runs, so edits never change it.
+	ClientProto string
+	// UpstreamProto is the HTTP version LightProxy used towards the server
+	// (the request line it sent). It differs from ClientProto when an HTTP/2
+	// request was translated for an HTTP/1.1 upstream; empty if nothing was
+	// sent upstream.
+	UpstreamProto string
 }
 
 // Hooks connect the proxy to the rest of the application. All are optional.
@@ -70,6 +80,10 @@ type Config struct {
 	Hooks   Hooks
 	MaxBody int64 // max buffered body size (request & response); larger responses stream
 	Logger  *slog.Logger
+	// HTTP2 offers HTTP/2 to clients: "h2" in the MITM TLS handshake (ALPN)
+	// and cleartext HTTP/2 with prior knowledge. Without it every client is
+	// held to HTTP/1.1.
+	HTTP2 bool
 }
 
 // Proxy is an intercepting HTTP proxy server.
@@ -216,6 +230,16 @@ func (p *Proxy) serve(ctx context.Context, c net.Conn, br *bufio.Reader, fixed *
 			return
 		}
 		_ = c.SetReadDeadline(time.Time{})
+		if p.cfg.HTTP2 && isH2Preface(req) {
+			// Cleartext HTTP/2 with prior knowledge: "PRI * HTTP/2.0" plus
+			// a blank line has been read; "SM\r\n\r\n" completes the preface.
+			rest := make([]byte, len(h2PrefaceTail))
+			if _, err := io.ReadFull(br, rest); err != nil || string(rest) != h2PrefaceTail {
+				return
+			}
+			p.serveH2(ctx, c, br, fixed)
+			return
+		}
 		if fixed == nil && req.Method == "CONNECT" {
 			p.handleConnect(ctx, c, br, req)
 			return
@@ -274,8 +298,12 @@ func (p *Proxy) handleConnect(ctx context.Context, c net.Conn, br *bufio.Reader,
 		p.serve(ctx, c, br, &sender.Target{Host: host, Port: port})
 		return
 	}
+	alpn := []string{"http/1.1"}
+	if p.cfg.HTTP2 {
+		alpn = []string{"h2", "http/1.1"}
+	}
 	tc := tls.Server(&prefixConn{Conn: c, r: br}, &tls.Config{
-		NextProtos: []string{"http/1.1"},
+		NextProtos: alpn,
 		MinVersion: tls.VersionTLS10,
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			name := hello.ServerName
@@ -296,6 +324,18 @@ func (p *Proxy) handleConnect(ctx context.Context, c net.Conn, br *bufio.Reader,
 	// Prefer SNI as the upstream host when CONNECT used an IP address.
 	if sni := tc.ConnectionState().ServerName; sni != "" && net.ParseIP(host) != nil {
 		target.Host = sni
+	}
+	if tc.ConnectionState().NegotiatedProtocol == "h2" {
+		br := bufio.NewReaderSize(tc, 32<<10)
+		preface := make([]byte, len(h2ClientPreface))
+		_ = tc.SetReadDeadline(time.Now().Add(clientIdle))
+		if _, err := io.ReadFull(br, preface); err != nil || string(preface) != h2ClientPreface {
+			p.cfg.Logger.Debug("proxy: bad HTTP/2 client preface", "host", host, "err", err)
+			return
+		}
+		_ = tc.SetReadDeadline(time.Time{})
+		p.serveH2(ctx, tc, br, &target)
+		return
 	}
 	p.serve(ctx, tc, bufio.NewReaderSize(tc, 32<<10), &target)
 }
@@ -380,6 +420,8 @@ func (p *Proxy) resolveTarget(req *httpmsg.Request, fixed *sender.Target) (sende
 // handleRequest processes one request. It returns false if the client
 // connection must be closed afterwards.
 func (p *Proxy) handleRequest(ctx context.Context, c net.Conn, br *bufio.Reader, req *httpmsg.Request, fixed *sender.Target) bool {
+	// An HTTP/1.x connection: the version is the one in the request line.
+	clientProto := httpmsg.NormalizeProto(req.Proto)
 	clientClose := req.Headers.HasToken("Connection", "close") ||
 		req.Headers.HasToken("Proxy-Connection", "close") ||
 		(req.Proto == "HTTP/1.0" && !req.Headers.HasToken("Connection", "keep-alive") && !req.Headers.HasToken("Proxy-Connection", "keep-alive"))
@@ -415,7 +457,7 @@ func (p *Proxy) handleRequest(ctx context.Context, c net.Conn, br *bufio.Reader,
 		return p.serveLocal(c, req) && !clientClose
 	}
 
-	ex := &Exchange{Target: target, Request: req, Start: time.Now(), ListenerPort: p.selfPort}
+	ex := &Exchange{Target: target, Request: req, Start: time.Now(), ListenerPort: p.selfPort, ClientProto: clientProto}
 	completed := false
 	complete := func() {
 		if completed {
@@ -441,7 +483,11 @@ func (p *Proxy) handleRequest(ctx context.Context, c net.Conn, br *bufio.Reader,
 	upClose := clientClose || req.Headers.HasToken("Connection", "close")
 	isUpgrade := req.Headers.Has("Upgrade") && req.Headers.HasToken("Connection", "upgrade")
 
-	xch, err := p.cfg.Sender.RoundTrip(ctx, target, req.Bytes(), req.Method, upClose)
+	// A request edited into HTTP/2 form while intercepted is translated,
+	// like requests arriving over HTTP/2.
+	up := req.ToHTTP1()
+	ex.UpstreamProto = httpmsg.NormalizeProto(up.Proto)
+	xch, err := p.cfg.Sender.RoundTrip(ctx, target, up.Bytes(), up.Method, upClose)
 	if err != nil {
 		ex.Err = err
 		writeSimple(c, 502, "Bad Gateway", "LightProxy could not reach "+target.Addr()+": "+err.Error(), true)
@@ -619,11 +665,20 @@ func (p *Proxy) isSelf(t sender.Target) bool {
 }
 
 func writeSimple(w io.Writer, code int, reason, msg string, closeConn bool) {
+	_, _ = w.Write(simpleResponse(code, reason, msg, closeConn).Bytes())
+}
+
+// simpleResponse is a short plain-text answer generated by LightProxy.
+func simpleResponse(code int, reason, msg string, closeConn bool) *httpmsg.Response {
 	body := msg + "\n"
 	conn := "keep-alive"
 	if closeConn {
 		conn = "close"
 	}
-	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: %s\r\nX-LightProxy: 1\r\n\r\n%s",
-		code, reason, len(body), conn, body)
+	return &httpmsg.Response{Proto: httpmsg.ProtoHTTP11, StatusCode: code, Reason: reason, Body: []byte(body), Headers: httpmsg.Headers{
+		{Name: "Content-Type", Value: "text/plain; charset=utf-8"},
+		{Name: "Content-Length", Value: strconv.Itoa(len(body))},
+		{Name: "Connection", Value: conn},
+		{Name: "X-LightProxy", Value: "1"},
+	}}
 }

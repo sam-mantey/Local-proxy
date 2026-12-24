@@ -100,6 +100,8 @@ var SortKeys = map[string]sortCol{
 	"duration": {"duration_ms", 0},
 	"source":   {"source", 1},
 	"listener": {"listener_port", 2},
+	"proto":    {"client_proto", 1},
+	"upstream": {"upstream_proto", 1},
 }
 
 // orderBy builds the ORDER BY clause. Missing values always sort last,

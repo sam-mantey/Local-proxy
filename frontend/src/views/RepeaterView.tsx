@@ -4,8 +4,9 @@ import { useApp, type RepeaterTab } from '../lib/store'
 import { MessageViewer, viewRaw } from '../components/MessageViewer'
 import { MessageEditor } from '../components/MessageEditor'
 import { Inspector, WithInspector, useInspectorLink } from '../components/Inspector'
+import { ProtoChip } from '../components/ProtoChip'
 import { Split } from '../components/Split'
-import { fmtBytes, lineDiff, statusClass, targetFromRaw } from '../lib/http'
+import { fmtBytes, lineDiff, protoOfRaw, statusClass, targetFromRaw, willSendAs } from '../lib/http'
 
 export function RepeaterView() {
   const { tabs, activeTab, setActiveTab, closeTab, newTab, updateTab } = useApp()
@@ -48,8 +49,14 @@ export function RepeaterView() {
 function RepeaterPanel({ tab }: { tab: RepeaterTab }) {
   const { updateTab, toast, view } = useApp()
   const [compare, setCompare] = useState(false)
+  const [showSent, setShowSent] = useState(false)
   const link = useInspectorLink()
   const result = tab.index >= 0 ? tab.results[tab.index] : null
+  // The version the request is written in (its start line) and the one it
+  // will go out with; the result records what was actually used.
+  const reqProto = useMemo(() => protoOfRaw(tab.raw), [tab.raw])
+  const translated = !!result && !!result.sentProto && !!result.requestProto && result.sentProto !== result.requestProto
+  useEffect(() => { if (!translated) setShowSent(false) }, [translated])
 
   const send = useCallback(async () => {
     if (tab.sending) return
@@ -127,18 +134,27 @@ function RepeaterPanel({ tab }: { tab: RepeaterTab }) {
             onClose={close}
             request={{ raw: tab.raw, onChange: (raw) => updateTab(tab.id, { raw }), scheme: tab.tls ? 'https' : 'http' }}
             response={result?.response ? { raw: viewRaw(result.response), meta: result.response } : null}
+            protocols={{ kind: 'repeater', client: reqProto, upstream: willSendAs(reqProto), pending: true }}
           />
         )}>
           <Split dir="h" initial={0.5} storageKey="repeater" stackBelow={700}>
             <MessageEditor
               raw={tab.raw}
               onChange={(raw) => updateTab(tab.id, { raw })}
-              title="Request"
+              title={<>Request<ProtoChip kind="repeater" client={reqProto} upstream={willSendAs(reqProto)} /></>}
               prefKey="repeater-req"
               onSubmit={send}
               onSelectRaw={link.selectRequest}
               locate={link.locate.request}
             />
+            {showSent && result ? (
+              <MessageEditor
+                raw={result.sent}
+                title={<>Sent request<span className="proto-chip xlat" title={`Translated from ${result.requestProto}`}>{result.sentProto}</span></>}
+                prefKey="repeater-sent"
+                actions={<button className="small" onClick={() => setShowSent(false)}>Show response</button>}
+              />
+            ) : (
             <MessageViewer
               title={result ? (result.error ? 'Error' : `Response`) : 'Response'}
               msg={result?.response}
@@ -149,11 +165,19 @@ function RepeaterPanel({ tab }: { tab: RepeaterTab }) {
               actions={result && !result.error && (
                 <span className="resp-meta">
                   <span className={`status-chip ${statusClass(result.status)}`}>{result.status}</span>
+                  {result.responseProto && <span className="proto-chip" title="Version in the server's status line">{result.responseProto}</span>}
                   <span>{result.durationMs} ms</span>
                   {result.flowId > 0 && <span className="muted">#{result.flowId}</span>}
+                  {translated && (
+                    <button className="small" onClick={() => setShowSent(true)}
+                      title={`LightProxy's upstream connections use HTTP/1.1: this ${result.requestProto} request was sent as ${result.sentProto}. Show exactly what was sent.`}>
+                      Sent as {result.sentProto}…
+                    </button>
+                  )}
                 </span>
               )}
             />
+            )}
           </Split>
         </WithInspector>
       )}

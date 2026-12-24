@@ -25,6 +25,13 @@ export interface FlowSummary {
   title: string
   ip: string
   listenerPort: number
+  /**
+   * HTTP version between the client and LightProxy ("HTTP/2", "HTTP/1.1", …):
+   * negotiated for proxy traffic, as written for Repeater/MCP. '' if unknown.
+   */
+  clientProto: string
+  /** HTTP version LightProxy used towards the server. '' if nothing was sent. */
+  upstreamProto: string
   url: string
 }
 
@@ -98,6 +105,10 @@ export interface InterceptItem {
   status?: number
   raw: string
   request?: string
+  /** HTTP version between the client and LightProxy. */
+  clientProto: string
+  /** HTTP version towards the server (requests: the version they will be sent as). */
+  upstreamProto: string
 }
 
 export interface Status {
@@ -129,10 +140,25 @@ export interface Settings {
   timeoutSec: number
   maxBodyMB: number
   recordRepeater: boolean
+  /** Offer HTTP/2 to clients (ALPN h2). */
+  http2: boolean
+  /** Configuration files loaded, in order, at every startup. */
+  startupConfigFiles?: string[]
   mcpEnabled: boolean
   mcpAddr: string
   mcpToken: string
   mcpAllowIntercept: boolean
+}
+
+/** What loading a configuration file changed (or why it failed). */
+export interface ConfigReport {
+  file: string
+  format: 'lightproxy' | 'burp' | ''
+  time: string
+  startup: boolean
+  changes: string[]
+  warnings: string[]
+  error: string
 }
 
 export interface SendRequest { host: string; port: number; tls: boolean; raw: string; fixLength: boolean; source?: string }
@@ -142,9 +168,16 @@ export interface SendResult {
   status: number
   durationMs: number
   ttfbMs: number
+  /** The request exactly as transmitted (an HTTP/2 request is translated to HTTP/1.1). */
   sent: string
   response: MessageView | null
   error: string
+  /** Version the request was written in. */
+  requestProto: string
+  /** Version it was sent to the server with. */
+  sentProto: string
+  /** Version in the server's status line ('' without a response). */
+  responseProto: string
 }
 
 export interface RepeaterTabData { name: string; host: string; port: number; tls: boolean; raw: string }

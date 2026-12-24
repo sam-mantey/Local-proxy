@@ -8,7 +8,8 @@ import {
 } from '../lib/historyFilter'
 import { COLUMNS, MIN_COL_WIDTH, colWidth, normalizeLayout, visibleCols, type Col, type Layout } from '../lib/columns'
 import { MessageViewer, useOriginals, viewRaw } from '../components/MessageViewer'
-import { Inspector, WithInspector, useInspectorLink } from '../components/Inspector'
+import { Inspector, WithInspector, protocolsOfFlow, useInspectorLink } from '../components/Inspector'
+import { ProtoChip, serverProtoChip } from '../components/ProtoChip'
 import { Split } from '../components/Split'
 import { ContextMenu, type MenuState } from '../components/ContextMenu'
 import { FilterDialog } from '../components/FilterDialog'
@@ -450,11 +451,12 @@ export function HistoryView({ active }: { active: boolean }) {
                 readOnlyHint="Captured traffic is shown read-only and is never modified. Send it to Repeater to edit a copy."
                 request={{ raw: viewRaw(ver.request), meta: ver.request, scheme: detail.scheme === 'https' ? 'https' : 'http' }}
                 response={ver.response ? { raw: viewRaw(ver.response), meta: ver.response } : null}
+                  protocols={protocolsOfFlow(detail)}
               />
             )}>
               <Split dir="h" initial={0.5} storageKey="history-detail" stackBelow={700}>
                 <MessageViewer
-                  title={`Request #${detail.id}`}
+                  title={<>Request #{detail.id}<ProtoChip client={detail.clientProto} upstream={detail.upstreamProto} kind={detail.source === 'proxy' ? 'proxy' : 'repeater'} /></>}
                   msg={ver.request}
                   prefKey="history-req"
                   onSelectRaw={link.selectRequest}
@@ -463,7 +465,7 @@ export function HistoryView({ active }: { active: boolean }) {
                 />
                 <div className="resp-col">
                   <MessageViewer
-                    title={`Response ${detail.status ? detail.status : ''} · ${fmtTime(detail.time)} · ${detail.durationMs} ms`}
+                    title={<>{`Response ${detail.status ? detail.status : ''} · ${fmtTime(detail.time)} · ${detail.durationMs} ms`}{serverProtoChip(detail)}</>}
                     msg={ver.response}
                     prefKey="history-resp"
                     onSelectRaw={link.selectResponse}

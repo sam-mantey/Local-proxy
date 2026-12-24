@@ -30,6 +30,13 @@ type Settings struct {
 	TimeoutSec     int    `json:"timeoutSec"`
 	MaxBodyMB      int    `json:"maxBodyMB"`
 	RecordRepeater bool   `json:"recordRepeater"`
+	// HTTP2 offers HTTP/2 to clients (ALPN "h2"). When off, clients are
+	// held to HTTP/1.1, as LightProxy did before it supported HTTP/2.
+	HTTP2 bool `json:"http2"`
+
+	// StartupConfigFiles are configuration files (see config.go) loaded, in
+	// order, every time LightProxy starts.
+	StartupConfigFiles []string `json:"startupConfigFiles,omitempty"`
 
 	MCPEnabled bool   `json:"mcpEnabled"`
 	MCPAddr    string `json:"mcpAddr"`
@@ -47,6 +54,7 @@ func DefaultSettings() Settings {
 		TimeoutSec:        60,
 		MaxBodyMB:         32,
 		RecordRepeater:    true,
+		HTTP2:             true,
 		MCPEnabled:        true,
 		MCPAddr:           "127.0.0.1:9876",
 		MCPAllowIntercept: true,
@@ -94,6 +102,13 @@ func (s *Settings) Validate() error {
 	s.InterceptSkipExt = clean(s.InterceptSkipExt)
 	s.Scope = clean(s.Scope)
 	s.Passthrough = clean(s.Passthrough)
+	files := []string{}
+	for _, f := range s.StartupConfigFiles {
+		if f = strings.TrimSpace(f); f != "" && !contains(files, f) {
+			files = append(files, f)
+		}
+	}
+	s.StartupConfigFiles = files
 	return nil
 }
 

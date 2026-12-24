@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
-import { api, errMsg } from '../lib/api'
-import { useApp } from '../lib/store'
+import { api, errMsg, onEvent } from '../lib/api'
+import { baseName, useApp } from '../lib/store'
 import { showTargetTab } from './TargetView'
-import type { ScopeRule, Settings } from '../lib/types'
+import { fmtTime } from '../lib/http'
+import type { ConfigReport, ScopeRule, Settings } from '../lib/types'
 
 const lines = (a: string[] | null) => (a ?? []).join('\n')
 const parseLines = (s: string) => s.split(/[\n,]/).map((x) => x.trim()).filter(Boolean)
@@ -15,6 +16,7 @@ export function SettingsView({ active }: { active: boolean }) {
   const [scopeRules, setScopeRules] = useState<ScopeRule[]>([])
   const [pass, setPass] = useState('')
   const [skip, setSkip] = useState('')
+  const [reports, setReports] = useState<ConfigReport[]>([])
 
   const reload = () =>
     api.settings().then((v) => {
@@ -29,6 +31,15 @@ export function SettingsView({ active }: { active: boolean }) {
     reload()
     api.mcpConfig().then(setSnippets).catch(() => {})
     api.scopeRules().then(setScopeRules).catch(() => {})
+    api.configReports().then((r) => setReports(r ?? [])).catch(() => {})
+    // A configuration file was loaded (here, or by "lightproxy --config-file"
+    // while running): show the new settings and the report.
+    return onEvent<ConfigReport>('config', () => {
+      reload()
+      api.scopeRules().then(setScopeRules).catch(() => {})
+      api.configReports().then((r) => setReports(r ?? [])).catch(() => {})
+      api.mcpConfig().then(setSnippets).catch(() => {})
+    })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active])
 
@@ -50,6 +61,14 @@ export function SettingsView({ active }: { active: boolean }) {
       toast(errMsg(e), 'error')
     }
   }
+  // The startup list is saved as soon as it changes; keep it out of "unsaved changes".
+  const setStartup = (list: string[] | null) => {
+    if (!list) return
+    setS((cur) => (cur ? { ...cur, startupConfigFiles: list } : cur))
+    setSaved((sv) => { try { return JSON.stringify({ ...JSON.parse(sv), startupConfigFiles: list }) } catch { return sv } })
+  }
+  const startup = s.startupConfigFiles ?? []
+  const loadConfig = () => api.loadConfigFile().catch((e) => toast(errMsg(e), 'error'))
   const copy = (t: string) => api.clipboard(t).then(() => toast('Copied', 'ok')).catch((e) => toast(errMsg(e), 'error'))
 
   return (
@@ -97,6 +116,72 @@ export function SettingsView({ active }: { active: boolean }) {
             </div>
           </div>
           <label className="check"><input type="checkbox" checked={s.recordRepeater} onChange={(e) => set('recordRepeater', e.target.checked)} /> Record Repeater and MCP requests in history</label>
+          <label className="check"><input type="checkbox" checked={s.http2} onChange={(e) => set('http2', e.target.checked)} /> Offer HTTP/2 to clients</label>
+          <p className="hint">
+            Browsers then talk HTTP/2 to LightProxy, and history records it as HTTP/2 with its pseudo-headers. Connections to servers
+            use HTTP/1.1, so HTTP/2 requests are translated on the way out; both versions are shown. When off, clients are held to
+            HTTP/1.1. Changing this restarts the proxy listener. (HTTP/3 runs over QUIC/UDP, which browsers do not send through an HTTP proxy.)
+          </p>
+        </section>
+
+        <section className="card">
+          <h3>Configuration files</h3>
+          <p className="muted">
+            Load settings and scope from a file, now or at every startup. LightProxy's own files and Burp Suite options files
+            (project or user options JSON) are accepted; from Burp files the target scope, TLS pass-through hosts and upstream
+            proxy are imported. You see what a file changes before it is applied.
+          </p>
+          <div className="inline-row">
+            <button className="primary" onClick={loadConfig} disabled={dirty}
+              title={dirty ? 'Save or discard the unsaved changes on this page first' : 'Choose a file, review what it changes, then apply it'}>Load configuration file…</button>
+            <button onClick={() => api.saveConfigFile().then((p) => p && toast('Saved ' + p, 'ok')).catch((e) => toast(errMsg(e), 'error'))}
+              title="Write the current settings and scope to a file (the MCP token is left out)">Save configuration file…</button>
+          </div>
+          <div className="row">
+            <label>Loaded at every startup, in this order (later files win)</label>
+            {startup.length === 0 && <span className="muted small">None.</span>}
+            {startup.map((f) => (
+              <div className="inline-row cfg-file" key={f}>
+                <code title={f}>{f}</code>
+                <span className="spacer" />
+                <button className="small" onClick={() => api.removeStartupConfigFile(f).then(setStartup).catch((e) => toast(errMsg(e), 'error'))}>Remove</button>
+              </div>
+            ))}
+            <div className="inline-row">
+              <button onClick={() => api.addStartupConfigFile('').then(setStartup).catch((e) => toast(errMsg(e), 'error'))}>Add file…</button>
+            </div>
+          </div>
+          <p className="hint">
+            Command line: <code>lightproxy --config-file FILE</code> (repeatable) loads files at startup, or into this window if
+            LightProxy is already running. <code>lightproxy-headless -config-file FILE</code> does the same and reloads on SIGHUP.
+          </p>
+          {reports.length > 0 && (
+            <div className="row">
+              <label>Loaded since LightProxy started</label>
+              {[...reports].reverse().map((r, i) => (
+                <details className={`cfg-report ${r.error ? 'bad' : ''}`} key={`${r.time}-${i}`} open={i === 0}>
+                  <summary>
+                    <span className={`dot ${r.error ? 'bad' : 'ok'}`} />
+                    <span className="mono" title={r.file}>{baseName(r.file)}</span>
+                    {r.format === 'burp' && <span className="tag">Burp</span>}
+                    {r.startup && <span className="tag">startup</span>}
+                    <span className="muted small">
+                      {fmtTime(r.time)} · {r.error ? 'not loaded' : `${r.changes.length} change${r.changes.length === 1 ? '' : 's'}`}
+                      {r.warnings.length > 0 && ` · ${r.warnings.length} not used`}
+                    </span>
+                    <span className="spacer" />
+                    {!r.error && !startup.includes(r.file) && (
+                      <button className="small" onClick={(e) => { e.preventDefault(); api.addStartupConfigFile(r.file).then(setStartup).catch((er) => toast(errMsg(er), 'error')) }}>Load at startup</button>
+                    )}
+                  </summary>
+                  {r.error && <div className="cfg-line err">{r.error}</div>}
+                  {!r.error && r.changes.length === 0 && <div className="cfg-line muted">Nothing to change: everything in the file was already set.</div>}
+                  {r.changes.map((c, j) => <div className="cfg-line" key={j}>{c}</div>)}
+                  {r.warnings.map((w, j) => <div className="cfg-line warn" key={j}>Not used: {w}</div>)}
+                </details>
+              ))}
+            </div>
+          )}
         </section>
 
         <section className="card">

@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -26,8 +28,16 @@ func main() {
 		cfgDir    = flag.String("config-dir", "", "config directory (default ~/.config/lightproxy)")
 		dataDir   = flag.String("data-dir", "", "data directory (default ~/.local/share/lightproxy)")
 		verbose   = flag.Bool("v", false, "verbose logging")
+		cfgFiles  fileList
 	)
+	flag.Var(&cfgFiles, "config-file", "configuration `file` to load at startup: LightProxy or Burp Suite options JSON (repeatable; later files win; reloaded on SIGHUP)")
 	flag.Parse()
+	cwd, _ := os.Getwd()
+	for i, f := range cfgFiles {
+		if !filepath.IsAbs(f) {
+			cfgFiles[i] = filepath.Join(cwd, f)
+		}
+	}
 
 	level := slog.LevelInfo
 	if *verbose {
@@ -42,19 +52,31 @@ func main() {
 	}
 	defer e.Close()
 
-	s := e.Settings()
-	if *proxyAddr != "" {
-		s.ProxyAddr = *proxyAddr
+	// configure loads the configuration files (the startup list from
+	// settings, then -config-file) and applies the command-line flags, which
+	// win over files.
+	configure := func() error {
+		cfgErr := e.LoadStartupConfigs(context.Background(), cfgFiles)
+		s := e.Settings()
+		if *proxyAddr != "" {
+			s.ProxyAddr = *proxyAddr
+		}
+		if *mcpAddr != "" {
+			s.MCPAddr = *mcpAddr
+		}
+		if *noMCP || *stdio {
+			s.MCPEnabled = false
+		}
+		// Interception is a UI-driven feature; never start headless with it on.
+		s.InterceptRequests, s.InterceptResponses = false, false
+		if err := e.UpdateSettings(s); err != nil {
+			return err
+		}
+		return cfgErr
 	}
-	if *mcpAddr != "" {
-		s.MCPAddr = *mcpAddr
-	}
-	if *noMCP || *stdio {
-		s.MCPEnabled = false
-	}
-	// Interception is a UI-driven feature; never start headless with it on.
-	s.InterceptRequests, s.InterceptResponses = false, false
-	if err := e.UpdateSettings(s); err != nil {
+	// A configuration file that cannot be loaded stops the start: running
+	// with other settings or scope than asked for would be worse.
+	if err := configure(); err != nil {
 		fmt.Fprintln(os.Stderr, "lightproxy:", err)
 		os.Exit(1)
 	}
@@ -68,6 +90,18 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// SIGHUP: load the configuration files again while running.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go func() {
+		for range hup {
+			log.Info("SIGHUP: reloading configuration files")
+			if err := configure(); err != nil {
+				log.Error("reloading configuration", "err", err)
+			}
+		}
+	}()
+
 	if *stdio {
 		if err := mcpserver.NewServer(e).Run(ctx, &mcp.StdioTransport{}); err != nil && ctx.Err() == nil {
 			log.Error("mcp stdio", "err", err)
@@ -80,3 +114,9 @@ func main() {
 	<-ctx.Done()
 	log.Info("shutting down")
 }
+
+// fileList is a repeatable string flag.
+type fileList []string
+
+func (f *fileList) String() string     { return strings.Join(*f, ",") }
+func (f *fileList) Set(v string) error { *f = append(*f, v); return nil }

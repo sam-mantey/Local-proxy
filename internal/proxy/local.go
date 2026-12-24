@@ -3,6 +3,7 @@ package proxy
 import (
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"lightproxy/internal/httpmsg"
@@ -29,6 +30,13 @@ code{background:#23262e;padding:2px 6px;border-radius:4px}li{margin:6px 0}.muted
 // serveLocal answers requests addressed to the proxy itself (the
 // "http://lightproxy/" page). It returns false if the connection should close.
 func (p *Proxy) serveLocal(w io.Writer, req *httpmsg.Request) bool {
+	resp := p.localResponse(req)
+	_, err := w.Write(resp.Bytes())
+	return err == nil
+}
+
+// localResponse builds the answer to a request for the proxy's own page.
+func (p *Proxy) localResponse(req *httpmsg.Request) *httpmsg.Response {
 	path := req.Path()
 	if i := strings.IndexByte(path, '?'); i >= 0 {
 		path = path[:i]
@@ -43,19 +51,18 @@ func (p *Proxy) serveLocal(w io.Writer, req *httpmsg.Request) bool {
 	case "/", "/index.html":
 		ctype, body = "text/html; charset=utf-8", []byte(fmt.Sprintf(localPage, p.cfg.CA.Fingerprint()))
 	default:
-		writeSimple(w, 404, "Not Found", "not found", false)
-		return true
+		return simpleResponse(404, "Not Found", "not found", false)
 	}
-	h := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\n", ctype, len(body))
+	resp := &httpmsg.Response{Proto: httpmsg.ProtoHTTP11, StatusCode: 200, Reason: "OK", Headers: httpmsg.Headers{
+		{Name: "Content-Type", Value: ctype},
+		{Name: "Content-Length", Value: strconv.Itoa(len(body))},
+		{Name: "Cache-Control", Value: "no-store"},
+	}}
 	if disp != "" {
-		h += "Content-Disposition: " + disp + "\r\n"
+		resp.Headers = append(resp.Headers, httpmsg.Header{Name: "Content-Disposition", Value: disp})
 	}
-	if req.Method == "HEAD" {
-		body = nil
+	if req.Method != "HEAD" {
+		resp.Body = body
 	}
-	if _, err := io.WriteString(w, h+"\r\n"); err != nil {
-		return false
-	}
-	_, err := w.Write(body)
-	return err == nil
+	return resp
 }

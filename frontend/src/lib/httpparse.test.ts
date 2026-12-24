@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { itemsAt, locatable, parseMessage } from './httpparse.ts'
+import { header, itemsAt, locatable, parseMessage } from './httpparse.ts'
 import { b64Decode, b64Encode, decodings, htmlDecode, htmlEncode, urlDecode, urlEncodeAll, urlEncodeKey, utf8Length } from './codec.ts'
 
 const slice = (raw: string, s: [number, number]) => raw.slice(s[0], s[1])
@@ -116,4 +116,14 @@ test('codecs', () => {
   assert.equal(utf8Length('aé€😀'), 1 + 2 + 3 + 4)
   assert.deepEqual(decodings('eyJhIjoxfQ').map((d) => d.label), ['Base64-decoded'])
   assert.deepEqual(decodings('plain').map((d) => d.label), [])
+})
+
+test('HTTP/2 text form: pseudo-headers are headers, version is HTTP/2', () => {
+  const raw = 'GET /a?x=1 HTTP/2\r\n:scheme: https\r\n:authority: ex.test\r\ncookie: a=1\r\ncookie: b=2\r\n\r\n'
+  const p = parseMessage(raw, 'request')
+  assert.equal(p.proto!.text, 'HTTP/2')
+  assert.deepEqual(p.headers.map((h) => [h.name, h.value]), [[':scheme', 'https'], [':authority', 'ex.test'], ['cookie', 'a=1'], ['cookie', 'b=2']])
+  assert.equal(p.warnings.length, 0)
+  assert.equal(p.cookies.length, 2)
+  assert.equal(header(p, ':authority')!.value, 'ex.test')
 })

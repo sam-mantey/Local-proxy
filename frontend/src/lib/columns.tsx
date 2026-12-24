@@ -53,7 +53,17 @@ export const COLUMNS: Col[] = [
   { id: 'notes', label: 'Notes', head: 'Notes', width: 180, cell: (r) => r.notes },
   { id: 'duration', label: 'Duration (ms)', head: 'ms', width: 54, align: 'right', cls: 'c-mono c-dim', cell: (r) => r.durationMs },
   { id: 'source', label: 'Source', head: 'Source', width: 70, cell: (r) => r.source, cellClass: (r) => 'src-' + r.source },
+  { id: 'proto', label: 'HTTP Version (client side)', head: 'Protocol', width: 74, cls: 'c-mono c-dim',
+    cell: (r) => <span title={protoTitle(r)}>{r.clientProto || '—'}{r.upstreamProto && r.clientProto && r.upstreamProto !== r.clientProto ? ' ⇄' : ''}</span> },
+  { id: 'upstream', label: 'HTTP Version (upstream)', head: 'Upstream', width: 74, cls: 'c-mono c-dim', cell: (r) => r.upstreamProto || '—' },
 ]
+
+function protoTitle(r: FlowSummary): string {
+  if (!r.clientProto) return 'HTTP version not recorded for this flow'
+  const side = r.source === 'proxy' ? 'Client → LightProxy' : 'Written as'
+  const up = r.upstreamProto ? `\nLightProxy → server: ${r.upstreamProto}` : ''
+  return `${side}: ${r.clientProto}${up}${r.upstreamProto && r.upstreamProto !== r.clientProto ? ' (translated)' : ''}`
+}
 
 const BY_ID = new Map(COLUMNS.map((c) => [c.id, c]))
 export const colById = (id: string) => BY_ID.get(id)
@@ -66,10 +76,13 @@ export interface Layout {
 }
 
 export const DEFAULT_LAYOUT: Layout = {
-  order: ['id', 'host', 'method', 'path', 'status', 'length', 'mime', 'ext', 'title', 'ip', 'time', 'duration', 'source', 'url', 'port', 'notes'],
-  hidden: ['url', 'port', 'notes'],
+  order: ['id', 'host', 'method', 'path', 'status', 'length', 'mime', 'ext', 'title', 'proto', 'ip', 'time', 'duration', 'source', 'url', 'port', 'notes', 'upstream'],
+  hidden: ['url', 'port', 'notes', 'upstream'],
   widths: {},
 }
+
+/** Columns added in a later version that saved layouts show right away (id → column it follows). */
+const SHOWN_WHEN_ADDED: Record<string, string> = { proto: 'title' }
 
 /** Repair a saved layout: drop unknown columns, append ones added since it was saved. */
 export function normalizeLayout(saved: Partial<Layout> | null | undefined): Layout {
@@ -78,8 +91,14 @@ export function normalizeLayout(saved: Partial<Layout> | null | undefined): Layo
   const hidden = (saved?.hidden ?? []).filter((id) => BY_ID.has(id))
   for (const id of DEFAULT_LAYOUT.order) {
     if (!order.includes(id)) {
-      order.push(id)
-      hidden.push(id)
+      // New columns join saved layouts hidden, except the ones listed in
+      // SHOWN_WHEN_ADDED, which are shown before the column they follow by default.
+      const after = SHOWN_WHEN_ADDED[id]
+      if (after !== undefined && order.includes(after)) order.splice(order.indexOf(after) + 1, 0, id)
+      else {
+        order.push(id)
+        if (after === undefined) hidden.push(id)
+      }
     }
   }
   const widths: Record<string, number> = {}

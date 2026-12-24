@@ -42,8 +42,16 @@ type Flow struct {
 	IP           string    `json:"ip"`           // remote address the request was sent to
 	ListenerPort int       `json:"listenerPort"` // proxy listener that captured it (0: not via proxy)
 	EndpointID   int64     `json:"endpointId"`   // site map entry (0: none, e.g. Repeater traffic)
-	Request      []byte    `json:"-"`
-	Response     []byte    `json:"-"`
+	// ClientProto is the HTTP version on the client side: the connection
+	// between the client and LightProxy for proxy traffic ("HTTP/2" when
+	// negotiated via ALPN), or the version the request was written in for
+	// Repeater/MCP. UpstreamProto is the version LightProxy used towards the
+	// server. They differ when LightProxy translated the request (HTTP/2
+	// client, HTTP/1.1 upstream). Empty when unknown.
+	ClientProto   string `json:"clientProto"`
+	UpstreamProto string `json:"upstreamProto"`
+	Request       []byte `json:"-"`
+	Response      []byte `json:"-"`
 	// OrigRequest/OrigResponse hold the message as it was before it was
 	// edited while intercepted (nil when it was not edited).
 	OrigRequest  []byte `json:"-"`
@@ -103,11 +111,15 @@ type Store struct {
 //	5  v0.3 layout, fully populated
 //	6  v0.4 layout (originals of edited traffic); ext/title not yet backfilled
 //	7  v0.4 layout, fully populated
+//	8  v0.4 layout + client/upstream HTTP versions; ext/title not yet backfilled
+//	9  v0.4 layout + client/upstream HTTP versions, fully populated
 const (
 	versionV2Backfill    = 2
 	versionV3Backfill    = 4
-	versionNeedsBackfill = 6
-	versionCurrent       = 7
+	versionV4Backfill    = 6
+	versionV4            = 7
+	versionNeedsBackfill = 8
+	versionCurrent       = 9
 )
 
 const schema = `
@@ -187,6 +199,22 @@ ALTER TABLE flow_bodies ADD COLUMN orig_request BLOB;
 ALTER TABLE flow_bodies ADD COLUMN orig_response BLOB;
 `
 
+// schemaV6 records the HTTP version of each side of a flow. Flows captured
+// before it were HTTP/1.x end to end: the request line was forwarded as
+// received, so its version is both the client's and the upstream one.
+var schemaV6 = []string{
+	`ALTER TABLE flows ADD COLUMN client_proto TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE flows ADD COLUMN upstream_proto TEXT NOT NULL DEFAULT ''`,
+	`UPDATE flows SET client_proto = (
+	   SELECT CASE
+	     WHEN instr(substr(CAST(b.request AS TEXT), 1, instr(CAST(b.request AS TEXT), char(13)) - 1), ' HTTP/1.1') > 0 THEN 'HTTP/1.1'
+	     WHEN instr(substr(CAST(b.request AS TEXT), 1, instr(CAST(b.request AS TEXT), char(13)) - 1), ' HTTP/1.0') > 0 THEN 'HTTP/1.0'
+	     ELSE '' END
+	   FROM flow_bodies b WHERE b.id = flows.id)
+	 WHERE EXISTS (SELECT 1 FROM flow_bodies b WHERE b.id = flows.id)`,
+	`UPDATE flows SET upstream_proto = client_proto`,
+}
+
 // epPathSQL is the endpoint path of flows.path: the query string removed.
 const epPathSQL = `COALESCE(NULLIF(CASE WHEN instr(flows.path, '?') > 0 THEN substr(flows.path, 1, instr(flows.path, '?') - 1) ELSE flows.path END, ''), '/')`
 
@@ -260,7 +288,7 @@ func migrate(db *sql.DB) error {
 	defer tx.Rollback()
 	// Each step brings the schema one layout forward. The ext/title backfill
 	// still pending from an older version stays pending.
-	pending := version == versionV2Backfill || version == versionV3Backfill
+	pending := version == versionV2Backfill || version == versionV3Backfill || version == versionV4Backfill
 	if version < versionV2Backfill {
 		if err := migrateV1(tx, legacy > 0); err != nil {
 			return err
@@ -277,8 +305,15 @@ func migrate(db *sql.DB) error {
 			}
 		}
 	}
-	if _, err := tx.Exec(schemaV5); err != nil {
-		return err
+	if version < versionV4Backfill {
+		if _, err := tx.Exec(schemaV5); err != nil {
+			return err
+		}
+	}
+	for _, q := range schemaV6 {
+		if _, err := tx.Exec(q); err != nil {
+			return err
+		}
 	}
 	next := versionCurrent
 	if pending {
@@ -406,11 +441,11 @@ func (s *Store) Insert(ctx context.Context, f *Flow) error {
 	}
 	defer tx.Rollback()
 	res, err := tx.Exec(`INSERT INTO flows
-	(ts,source,scheme,host,port,method,path,status,mime,req_len,resp_len,duration_ms,error,edited,highlight,notes,ext,title,ip,listener_port)
-	VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	(ts,source,scheme,host,port,method,path,status,mime,req_len,resp_len,duration_ms,error,edited,highlight,notes,ext,title,ip,listener_port,client_proto,upstream_proto)
+	VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		f.Time.UnixMilli(), f.Source, f.Scheme, f.Host, f.Port, f.Method, f.Path, f.Status, f.MIME,
 		f.ReqLen, f.RespLen, f.DurationMs, f.Error, boolInt(f.Edited), f.Highlight, f.Notes,
-		f.Ext, f.Title, f.IP, f.ListenerPort)
+		f.Ext, f.Title, f.IP, f.ListenerPort, f.ClientProto, f.UpstreamProto)
 	if err != nil {
 		return err
 	}
@@ -474,7 +509,7 @@ func boolInt(b bool) int {
 
 const summaryCols = `flows.id,flows.ts,flows.source,flows.scheme,flows.host,flows.port,flows.method,flows.path,flows.status,flows.mime,` +
 	`flows.req_len,flows.resp_len,flows.duration_ms,flows.error,flows.edited,flows.highlight,flows.notes,flows.ext,flows.title,flows.ip,` +
-	`flows.listener_port,flows.endpoint_id`
+	`flows.listener_port,flows.endpoint_id,flows.client_proto,flows.upstream_proto`
 
 func scanSummary(sc interface{ Scan(...any) error }, f *Flow, extra ...any) error {
 	var ts int64
@@ -482,7 +517,7 @@ func scanSummary(sc interface{ Scan(...any) error }, f *Flow, extra ...any) erro
 	var endpoint sql.NullInt64
 	dest := []any{&f.ID, &ts, &f.Source, &f.Scheme, &f.Host, &f.Port, &f.Method, &f.Path, &f.Status,
 		&f.MIME, &f.ReqLen, &f.RespLen, &f.DurationMs, &f.Error, &edited, &f.Highlight, &f.Notes,
-		&f.Ext, &f.Title, &f.IP, &f.ListenerPort, &endpoint}
+		&f.Ext, &f.Title, &f.IP, &f.ListenerPort, &endpoint, &f.ClientProto, &f.UpstreamProto}
 	if err := sc.Scan(append(dest, extra...)...); err != nil {
 		return err
 	}

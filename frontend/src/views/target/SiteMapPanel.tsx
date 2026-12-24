@@ -11,7 +11,8 @@ import { fmtDateTime } from '../../lib/columns'
 import { fmtBytes, statusClass, toCurl } from '../../lib/http'
 import { Split } from '../../components/Split'
 import { MessageViewer, useOriginals, viewRaw } from '../../components/MessageViewer'
-import { Inspector, WithInspector, useInspectorLink } from '../../components/Inspector'
+import { Inspector, WithInspector, protocolsOfFlow, useInspectorLink } from '../../components/Inspector'
+import { ProtoChip, serverProtoChip } from '../../components/ProtoChip'
 import { VTable, type VCol } from '../../components/VTable'
 import { ContextMenu, type MenuItem, type MenuState } from '../../components/ContextMenu'
 import { Dialog } from '../../components/Dialog'
@@ -507,11 +508,12 @@ export function SiteMapPanel({ active, scopeDefined, onShowScope }: Props) {
                   readOnlyHint="Captured traffic is shown read-only and is never modified. Send it to Repeater to edit a copy."
                   request={{ raw: viewRaw(ver.request), meta: ver.request, scheme: detail.scheme === 'https' ? 'https' : 'http' }}
                   response={ver.response ? { raw: viewRaw(ver.response), meta: ver.response } : null}
+                  protocols={protocolsOfFlow(detail)}
                 />
               )}>
                 <Split dir="h" initial={0.5} storageKey="target-detail" stackBelow={700}>
                   <MessageViewer
-                    title={`Request #${detail.id} · ${detail.method} ${detail.url}`}
+                    title={<>{`Request #${detail.id} · ${detail.method} ${detail.url}`}<ProtoChip client={detail.clientProto} upstream={detail.upstreamProto} kind={detail.source === 'proxy' ? 'proxy' : 'repeater'} /></>}
                     msg={ver.request}
                     prefKey="target-req"
                     onSelectRaw={link.selectRequest}
@@ -519,7 +521,7 @@ export function SiteMapPanel({ active, scopeDefined, onShowScope }: Props) {
                     actions={<>{ver.toggle('request')}<button className="small" onClick={() => sendFlowToRepeater(detail.id, true)}>Repeater</button></>}
                   />
                   <MessageViewer
-                    title={`Response ${detail.status || ''} · ${detail.durationMs} ms`}
+                    title={<>{`Response ${detail.status || ''} · ${detail.durationMs} ms`}{serverProtoChip(detail)}</>}
                     msg={ver.response}
                     prefKey="target-resp"
                     onSelectRaw={link.selectResponse}

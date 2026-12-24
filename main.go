@@ -28,16 +28,26 @@ var assets embed.FS
 var icon []byte
 
 func main() {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
+	cwd, _ := os.Getwd()
+	configFiles, args, err := core.ConfigFileArgs(os.Args[1:], cwd)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "lightproxy:", err)
+		os.Exit(2)
+	}
+	if len(args) > 0 {
+		switch args[0] {
 		case "mcp-stdio":
-			os.Exit(runBridge(os.Args[2:]))
+			os.Exit(runBridge(args[1:]))
 		case "version", "--version", "-v":
 			fmt.Println("LightProxy", core.Version)
 			return
 		case "help", "--help", "-h":
 			fmt.Println(`Usage:
   lightproxy                      start the desktop application
+  lightproxy --config-file FILE   start it and load a configuration file (LightProxy or
+                                  Burp Suite options JSON; may be repeated, later files win).
+                                  If LightProxy is already running, the file is loaded into
+                                  the running application instead.
   lightproxy mcp-stdio [--url U] [--token T]
                                   bridge MCP stdio <-> the running app (for Claude Desktop etc.)
   lightproxy version`)
@@ -67,7 +77,9 @@ func main() {
 	}
 
 	app := NewApp(log, prefs)
-	err := wails.Run(&options.App{
+	app.configFiles = configFiles
+	app.secondary = otherInstanceRunning()
+	err = wails.Run(&options.App{
 		Title:            "LightProxy",
 		Width:            win.W,
 		Height:           win.H,
@@ -80,8 +92,12 @@ func main() {
 		OnShutdown:       app.shutdown,
 		Bind:             []interface{}{app},
 		SingleInstanceLock: &options.SingleInstanceLock{
-			UniqueId: "io.lightproxy.desktop",
-			OnSecondInstanceLaunch: func(options.SecondInstanceData) {
+			UniqueId: singleInstanceID,
+			OnSecondInstanceLaunch: func(d options.SecondInstanceData) {
+				// "lightproxy --config-file x.json" while running: load it here.
+				if files, _, err := core.ConfigFileArgs(d.Args, d.WorkingDirectory); err == nil {
+					app.loadConfigFiles(files)
+				}
 				app.focus()
 			},
 		},

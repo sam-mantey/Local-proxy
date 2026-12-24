@@ -31,6 +31,11 @@ type App struct {
 	mcp     *mcpserver.Manager
 	prefs   *uiprefs.Store
 	initErr string
+	// configFiles are the --config-file arguments, loaded during startup.
+	configFiles []string
+	// secondary is set when another instance was running at launch: this
+	// process is about to hand its arguments over and exit (see instance.go).
+	secondary bool
 
 	flowMu      sync.Mutex
 	pendingFlow []core.FlowSummary
@@ -45,6 +50,10 @@ func NewApp(log *slog.Logger, prefs *uiprefs.Store) *App {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	if a.secondary {
+		// Touch nothing while the running instance takes over.
+		time.Sleep(handOffGrace)
+	}
 	e, err := core.New(core.Options{Logger: a.log})
 	if err != nil {
 		a.initErr = err.Error()
@@ -60,6 +69,9 @@ func (a *App) startup(ctx context.Context) {
 	}
 	a.unsub = e.Bus.Subscribe(a.onEvent)
 	go a.flushLoop()
+	// Configuration files: the startup list from Settings, then the command
+	// line. Failures are kept in the reports shown in Settings.
+	_ = e.LoadStartupConfigs(ctx, a.configFiles)
 	if err := e.StartProxy(); err != nil {
 		a.log.Error("proxy start", "err", err)
 	}
@@ -503,4 +515,145 @@ func (a *App) ClearSiteMap() (bool, error) {
 		return false, nil
 	}
 	return true, e.ClearSiteMap(a.ctx)
+}
+
+// ---- configuration files ----
+
+var configFileFilters = []runtime.FileFilter{
+	{DisplayName: "Configuration files (*.json)", Pattern: "*.json"},
+	{DisplayName: "All files", Pattern: "*"},
+}
+
+// loadConfigFiles loads files handed over by a second "lightproxy
+// --config-file" invocation. The UI is told through "config" events.
+func (a *App) loadConfigFiles(files []string) {
+	if a.engine == nil || a.ctx == nil {
+		return
+	}
+	for _, f := range files {
+		_, _ = a.engine.LoadConfigFile(a.ctx, f, false)
+	}
+}
+
+// LoadConfigFile lets the user pick a configuration file (LightProxy or
+// Burp Suite options), shows what it would change and applies it once
+// confirmed. It returns nil if the user cancelled.
+func (a *App) LoadConfigFile() (*core.ConfigReport, error) {
+	e, err := a.eng()
+	if err != nil {
+		return nil, err
+	}
+	path, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "Load configuration file", Filters: configFileFilters})
+	if err != nil || path == "" {
+		return nil, err
+	}
+	prev, err := e.PreviewConfigFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(prev.Changes) > 0 {
+		res, err := runtime.MessageDialog(a.ctx, runtime.MessageDialogOptions{
+			Type: runtime.QuestionDialog, Title: "Load configuration file",
+			Message: configSummary(prev),
+			Buttons: []string{"Apply", "Cancel"}, DefaultButton: "Apply", CancelButton: "Cancel",
+		})
+		if err != nil || (res != "Apply" && res != "Yes") {
+			return nil, nil
+		}
+	}
+	// A failure is in the report (and announced by the "config" event).
+	rep, _ := e.LoadConfigFile(a.ctx, path, false)
+	return &rep, nil
+}
+
+// configSummary is the confirmation text for a previewed configuration file.
+func configSummary(r core.ConfigReport) string {
+	var b strings.Builder
+	kind := "LightProxy configuration"
+	if r.Format == "burp" {
+		kind = "Burp Suite options file"
+	}
+	fmt.Fprintf(&b, "%s\n(%s)\n\nThis will change:\n", r.File, kind)
+	const max = 14
+	for i, c := range r.Changes {
+		if i == max {
+			fmt.Fprintf(&b, "  … and %d more\n", len(r.Changes)-max)
+			break
+		}
+		if len(c) > 110 {
+			c = c[:110] + "…"
+		}
+		b.WriteString("  • " + c + "\n")
+	}
+	if n := len(r.Warnings); n > 0 {
+		fmt.Fprintf(&b, "\n%d part(s) of the file will not be used (listed in Settings after loading).\n", n)
+	}
+	b.WriteString("\nApply these changes?")
+	return b.String()
+}
+
+// SaveConfigFile writes the current settings and scope to a file chosen by
+// the user. Returns the path ("" if cancelled).
+func (a *App) SaveConfigFile() (string, error) {
+	e, err := a.eng()
+	if err != nil {
+		return "", err
+	}
+	path, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
+		Title: "Save configuration file", DefaultFilename: "lightproxy-config.json", Filters: configFileFilters,
+	})
+	if err != nil || path == "" {
+		return "", err
+	}
+	return path, e.SaveConfigFile(path)
+}
+
+// GetConfigReports returns the configuration files loaded since startup.
+func (a *App) GetConfigReports() []core.ConfigReport {
+	if a.engine == nil {
+		return []core.ConfigReport{}
+	}
+	return a.engine.ConfigReports()
+}
+
+// AddStartupConfigFile adds a file (path, or "" to pick one) to the list
+// loaded at every startup, after checking that it is a usable configuration
+// file. It returns the new list.
+func (a *App) AddStartupConfigFile(path string) ([]string, error) {
+	e, err := a.eng()
+	if err != nil {
+		return nil, err
+	}
+	if path == "" {
+		path, err = runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "Load this configuration file at every startup", Filters: configFileFilters})
+		if err != nil || path == "" {
+			return e.Settings().StartupConfigFiles, err
+		}
+	}
+	if _, err := e.PreviewConfigFile(path); err != nil {
+		return nil, err
+	}
+	if err := e.SetStartupConfigFiles(append(e.Settings().StartupConfigFiles, path)); err != nil {
+		return nil, err
+	}
+	return e.Settings().StartupConfigFiles, nil
+}
+
+// RemoveStartupConfigFile takes a file off the startup list and returns the
+// new list. The file itself and the settings it set are left as they are.
+func (a *App) RemoveStartupConfigFile(path string) ([]string, error) {
+	e, err := a.eng()
+	if err != nil {
+		return nil, err
+	}
+	keep := []string{}
+	for _, f := range e.Settings().StartupConfigFiles {
+		if f != path {
+			keep = append(keep, f)
+		}
+	}
+	if err := e.SetStartupConfigFiles(keep); err != nil {
+		return nil, err
+	}
+	return keep, nil
 }

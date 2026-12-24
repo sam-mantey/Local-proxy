@@ -58,7 +58,10 @@ func ParseEditedRequest(raw []byte, fixLength bool) (*Request, error) {
 	}
 	r.Body = append([]byte(nil), body...)
 	if fixLength && !r.Headers.HasToken("Transfer-Encoding", "chunked") {
-		if len(r.Body) > 0 || r.Headers.Has("Content-Length") || methodExpectsBody(r.Method) {
+		// HTTP/2 frames the body itself, so content-length is optional
+		// there: only an existing one is corrected (ToHTTP1 adds one for
+		// HTTP/1.1 servers).
+		if r.Headers.Has("Content-Length") || (!IsHTTP2(r.Proto) && (len(r.Body) > 0 || methodExpectsBody(r.Method))) {
 			r.Headers = r.Headers.Set("Content-Length", strconv.Itoa(len(r.Body)))
 		}
 	}

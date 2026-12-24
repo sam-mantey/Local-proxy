@@ -13,6 +13,7 @@ const (
 	EventSettings       = "settings"        // Data: Settings
 	EventScope          = "scope"           // Data: []scope.Rule; the scope changed
 	EventSiteMapReload  = "sitemap:reload"  // Data: nil; site map entries were removed
+	EventConfig         = "config"          // Data: ConfigReport; a configuration file was loaded (or failed to)
 )
 
 // Event is a notification for UIs.

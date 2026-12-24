@@ -3,9 +3,10 @@ import { api, errMsg, onEvent } from '../lib/api'
 import { useApp } from '../lib/store'
 import type { InterceptItem } from '../lib/types'
 import { MessageEditor } from '../components/MessageEditor'
-import { Inspector, WithInspector, useInspectorLink } from '../components/Inspector'
+import { Inspector, WithInspector, useInspectorLink, type ProtocolInfo } from '../components/Inspector'
+import { ProtoChip } from '../components/ProtoChip'
 import { Split } from '../components/Split'
-import { fmtTime } from '../lib/http'
+import { fmtTime, protoOfRaw, willSendAs } from '../lib/http'
 
 export function ProxyView() {
   const { status, toast, openRepeater, view } = useApp()
@@ -38,6 +39,12 @@ export function ProxyView() {
 
   const item = items.find((i) => i.id === selected) ?? null
   const text = item ? edits[item.id] ?? item.raw : ''
+  // Connection versions. A paused request has not been sent: what it will be
+  // sent as follows its (possibly edited) start line — HTTP/2 is translated
+  // for LightProxy's HTTP/1.1 upstream connection.
+  const protocols: ProtocolInfo | null = !item ? null : item.kind === 'request'
+    ? { kind: 'proxy', client: item.clientProto, upstream: willSendAs(protoOfRaw(text)) || item.upstreamProto, pending: true }
+    : { kind: 'proxy', client: item.clientProto, upstream: item.upstreamProto }
   const reqOn = !!status?.interceptRequests
   const respOn = !!status?.interceptResponses
 
@@ -123,6 +130,7 @@ export function ProxyView() {
                   <span className="m">{it.method}</span>
                   {it.kind === 'response' && <span className="st">{it.status}</span>}
                   <span className="u" title={it.url}>{it.url}</span>
+                  {it.clientProto === 'HTTP/2' && <ProtoChip client={it.clientProto} />}
                   <span className="t">{fmtTime(it.time)}</span>
                   {edits[it.id] !== undefined && edits[it.id] !== it.raw && <span className="edited">edited</span>}
                 </button>
@@ -140,6 +148,7 @@ export function ProxyView() {
                     onClose={close}
                     request={item.kind === 'request' ? edit : item.request ? { raw: item.request, scheme: edit.scheme, note: 'Headers only: the request has already been sent.' } : null}
                     response={item.kind === 'response' ? edit : null}
+                    protocols={protocols}
                   />
                 )
               }}>
@@ -154,6 +163,14 @@ export function ProxyView() {
                     <>
                       {item.kind === 'response' ? 'Response from ' : 'Request to '}
                       <span className="mono">{`${item.tls ? 'https' : 'http'}://${item.host}:${item.port}`}</span>
+                      {protocols && (item.kind === 'request'
+                        ? <ProtoChip client={protocols.client} upstream={protocols.upstream} />
+                        : <>
+                            <span className="proto-chip" title="The response is shown as the server sent it">from server: {protoOfRaw(text) || protocols.upstream}</span>
+                            {protocols.client && protocols.client !== (protoOfRaw(text) || protocols.upstream) && (
+                              <span className="proto-chip h2" title="Version of the client's connection to LightProxy">to client: {protocols.client}</span>
+                            )}
+                          </>)}
                     </>
                   }
                   actions={edits[item.id] !== undefined && edits[item.id] !== item.raw && (
@@ -196,3 +213,4 @@ function EmptyState({ reqOn }: { reqOn: boolean }) {
     </div>
   )
 }
+

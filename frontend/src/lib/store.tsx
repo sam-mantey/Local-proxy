@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api, errMsg, onEvent } from './api'
-import type { RepeaterTabData, SendResult, Status } from './types'
+import type { RepeaterTabData, SendResult, Status, ConfigReport } from './types'
 
 export type View = 'proxy' | 'target' | 'history' | 'repeater' | 'settings'
 
@@ -84,7 +84,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     refreshStatus()
     api.initError().then((e) => e && toast('Startup error: ' + e, 'error')).catch(() => {})
+    // Configuration files loaded during startup: say so if one failed.
+    api.configReports().then((rs) => {
+      const bad = (rs ?? []).filter((r) => r.error)
+      if (bad.length) toast(`Startup configuration file not loaded: ${baseName(bad[0].file)} — ${bad[0].error} (see Settings)`, 'error')
+    }).catch(() => {})
     const offs = [
+      onEvent<ConfigReport>('config', (r) => {
+        if (r.error) toast(`Configuration file not loaded: ${baseName(r.file)} — ${r.error}`, 'error')
+        else toast(`Configuration loaded: ${baseName(r.file)} (${r.changes.length ? `${r.changes.length} change${r.changes.length === 1 ? '' : 's'}` : 'nothing to change'})`, 'ok')
+      }),
       onEvent<Status>('status', setStatus),
       onEvent<RepeaterTabData>('repeater:open', (t) => {
         openRef.current(t, false)
@@ -157,4 +166,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [view, status, refreshStatus, toast, toasts, tabs, activeTab, openRepeater, sendFlowToRepeater, updateTab, closeTab, newTab],
   )
   return <AppCtx.Provider value={value}>{children}</AppCtx.Provider>
+}
+
+/** Last component of a file path. */
+export function baseName(path: string): string {
+  return path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path
 }

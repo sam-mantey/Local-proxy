@@ -1,5 +1,6 @@
-// Package httpmsg implements an order- and case-preserving HTTP/1.x message
-// model. Unlike net/http it never canonicalises or reorders headers, so what
+// Package httpmsg implements an order- and case-preserving HTTP message
+// model: HTTP/1.x as on the wire, HTTP/2 in the textual form described in
+// proto.go. Unlike net/http it never canonicalises or reorders headers, so what
 // a user edits is exactly what is sent on the wire.
 package httpmsg
 
@@ -118,16 +119,17 @@ func (h Headers) writeTo(b *bytes.Buffer) {
 	}
 }
 
-// Request is an HTTP/1.x request.
+// Request is an HTTP request. For HTTP/2, Target is :path and Headers start
+// with the other pseudo-headers (see proto.go).
 type Request struct {
 	Method  string
 	Target  string // request-target as sent: origin-form, absolute-form or authority-form
-	Proto   string // e.g. "HTTP/1.1"
+	Proto   string // version as received: "HTTP/1.0", "HTTP/1.1" or "HTTP/2"
 	Headers Headers
 	Body    []byte // decoded from chunked transfer encoding if it was chunked
 }
 
-// Response is an HTTP/1.x response.
+// Response is an HTTP response.
 type Response struct {
 	Proto      string
 	StatusCode int
@@ -205,6 +207,13 @@ func readHead(br *bufio.Reader) (string, Headers, error) {
 			continue
 		}
 		i := strings.IndexByte(line, ':')
+		if i == 0 && len(line) > 1 {
+			// HTTP/2 pseudo-header (":authority: example.com"): the name
+			// starts with a colon, the separator is the next one.
+			if j := strings.IndexByte(line[1:], ':'); j > 0 {
+				i = j + 1
+			}
+		}
 		if i <= 0 {
 			return "", nil, fmt.Errorf("%w: bad header line %q", ErrMalformed, truncate(line, 80))
 		}

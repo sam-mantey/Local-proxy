@@ -29,7 +29,7 @@ import (
 )
 
 // Version of LightProxy.
-var Version = "0.4.0"
+var Version = "0.5.0"
 
 // Options for creating an Engine.
 type Options struct {
@@ -58,6 +58,8 @@ type Engine struct {
 	mcpURL     string
 	mcpErr     string
 	scopeRules []scope.Rule
+	// configReports are the configuration files loaded since startup.
+	configReports []ConfigReport
 
 	scopeM atomic.Pointer[scope.Matcher]
 
@@ -165,6 +167,7 @@ func (e *Engine) Settings() Settings {
 	s.InterceptSkipExt = clone(s.InterceptSkipExt)
 	s.Scope = clone(s.Scope)
 	s.Passthrough = clone(s.Passthrough)
+	s.StartupConfigFiles = clone(s.StartupConfigFiles)
 	return s
 }
 
@@ -191,7 +194,7 @@ func (e *Engine) UpdateSettings(s Settings) error {
 		e.forwardPending(intercept.KindResponse)
 	}
 	var err error
-	if running && (old.ProxyAddr != s.ProxyAddr || old.MaxBodyMB != s.MaxBodyMB) {
+	if running && (old.ProxyAddr != s.ProxyAddr || old.MaxBodyMB != s.MaxBodyMB || old.HTTP2 != s.HTTP2) {
 		_ = e.StopProxy()
 		err = e.StartProxy()
 	}
@@ -223,6 +226,7 @@ func (e *Engine) StartProxy() error {
 		Sender:  e.Sender,
 		MaxBody: int64(s.MaxBodyMB) << 20,
 		Logger:  e.log,
+		HTTP2:   s.HTTP2,
 		Hooks: proxy.Hooks{
 			OnRequest:    e.onRequest,
 			WantResponse: e.wantResponse,
@@ -331,7 +335,11 @@ func (e *Engine) onRequest(ctx context.Context, ex *proxy.Exchange) bool {
 		Method: ex.Request.Method,
 		URL:    targetURL(ex.Target, ex.Request.Path()),
 		Host:   ex.Target.Host, Port: ex.Target.Port, TLS: ex.Target.TLS,
-		Raw: string(ex.Request.Bytes()),
+		Raw:         string(ex.Request.Bytes()),
+		ClientProto: ex.ClientProto,
+		// What the request will go out as: HTTP/2 is translated for the
+		// HTTP/1.1 upstream connection.
+		UpstreamProto: httpmsg.NormalizeProto(ex.Request.ToHTTP1().Proto),
 	})
 	if d.Action == intercept.Drop {
 		return false
@@ -375,9 +383,11 @@ func (e *Engine) onResponse(ctx context.Context, ex *proxy.Exchange) bool {
 		Method: ex.Request.Method,
 		URL:    targetURL(ex.Target, ex.Request.Path()),
 		Host:   ex.Target.Host, Port: ex.Target.Port, TLS: ex.Target.TLS,
-		Status:  resp.StatusCode,
-		Raw:     original,
-		Request: string(ex.Request.Head()),
+		Status:        resp.StatusCode,
+		Raw:           original,
+		Request:       string(ex.Request.Head()),
+		ClientProto:   ex.ClientProto,
+		UpstreamProto: ex.UpstreamProto,
 	})
 	if d.Action == intercept.Drop {
 		return false
@@ -396,21 +406,23 @@ func (e *Engine) onResponse(ctx context.Context, ex *proxy.Exchange) bool {
 
 func (e *Engine) onComplete(ex *proxy.Exchange) {
 	f := &store.Flow{
-		Time:         ex.Start,
-		Source:       "proxy",
-		Scheme:       ex.Target.Scheme(),
-		Host:         ex.Target.Host,
-		Port:         ex.Target.Port,
-		Method:       ex.Request.Method,
-		Path:         ex.Request.Path(),
-		Request:      ex.Request.Bytes(),
-		ReqLen:       len(ex.Request.Body),
-		DurationMs:   ex.Duration.Milliseconds(),
-		Edited:       ex.ReqEdited || ex.RespEdited,
-		OrigRequest:  ex.OrigRequest,
-		OrigResponse: ex.OrigResponse,
-		IP:           ex.RemoteIP,
-		ListenerPort: ex.ListenerPort,
+		Time:          ex.Start,
+		Source:        "proxy",
+		Scheme:        ex.Target.Scheme(),
+		Host:          ex.Target.Host,
+		Port:          ex.Target.Port,
+		Method:        ex.Request.Method,
+		Path:          ex.Request.Path(),
+		Request:       ex.Request.Bytes(),
+		ReqLen:        len(ex.Request.Body),
+		DurationMs:    ex.Duration.Milliseconds(),
+		Edited:        ex.ReqEdited || ex.RespEdited,
+		OrigRequest:   ex.OrigRequest,
+		OrigResponse:  ex.OrigResponse,
+		IP:            ex.RemoteIP,
+		ListenerPort:  ex.ListenerPort,
+		ClientProto:   ex.ClientProto,
+		UpstreamProto: ex.UpstreamProto,
 	}
 	if ex.Err != nil {
 		f.Error = ex.Err.Error()
@@ -605,13 +617,22 @@ type SendRequest struct {
 
 // SendResult is the outcome of sending a request.
 type SendResult struct {
-	FlowID     int64        `json:"flowId"`
-	Status     int          `json:"status"`
-	DurationMs int64        `json:"durationMs"`
-	TTFBMs     int64        `json:"ttfbMs"`
-	Sent       string       `json:"sent"`
-	Response   *MessageView `json:"response"`
-	Error      string       `json:"error"`
+	FlowID     int64 `json:"flowId"`
+	Status     int   `json:"status"`
+	DurationMs int64 `json:"durationMs"`
+	TTFBMs     int64 `json:"ttfbMs"`
+	// Sent is the request exactly as transmitted. It differs from the
+	// request as written when an HTTP/2 request was translated for the
+	// HTTP/1.1 connection to the server.
+	Sent     string       `json:"sent"`
+	Response *MessageView `json:"response"`
+	Error    string       `json:"error"`
+	// RequestProto is the version the request was written in; SentProto
+	// the version it was sent upstream with; ResponseProto the version
+	// in the server's status line.
+	RequestProto  string `json:"requestProto"`
+	SentProto     string `json:"sentProto"`
+	ResponseProto string `json:"responseProto"`
 }
 
 // Send transmits a raw request and records it.
@@ -640,11 +661,19 @@ func (e *Engine) sendParsed(ctx context.Context, t sender.Target, req *httpmsg.R
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(s.TimeoutSec)*time.Second)
 	defer cancel()
 	start := time.Now()
-	res, err := e.Sender.Do(ctx, t, req, int64(s.MaxBodyMB)<<20)
-	out := SendResult{Sent: string(req.Bytes())}
+	// LightProxy's upstream connections are HTTP/1.1: an HTTP/2 request is
+	// translated for sending, and both versions are reported and recorded.
+	up := req.ToHTTP1()
+	res, err := e.Sender.Do(ctx, t, up, int64(s.MaxBodyMB)<<20)
+	out := SendResult{
+		Sent:         string(up.Bytes()),
+		RequestProto: httpmsg.NormalizeProto(req.Proto),
+		SentProto:    httpmsg.NormalizeProto(up.Proto),
+	}
 	f := &store.Flow{
 		Time: start, Source: source, Scheme: t.Scheme(), Host: t.Host, Port: t.Port,
 		Method: req.Method, Path: req.Path(), Request: req.Bytes(), ReqLen: len(req.Body),
+		ClientProto: out.RequestProto, UpstreamProto: out.SentProto,
 	}
 	if err != nil {
 		out.Error = err.Error()
@@ -652,6 +681,7 @@ func (e *Engine) sendParsed(ctx context.Context, t sender.Target, req *httpmsg.R
 		f.Error = err.Error()
 	} else {
 		out.Status = res.Response.StatusCode
+		out.ResponseProto = httpmsg.NormalizeProto(res.Response.Proto)
 		out.DurationMs = res.Duration.Milliseconds()
 		out.TTFBMs = res.TTFB.Milliseconds()
 		head := res.Response.Head()
@@ -705,7 +735,11 @@ func (m Modification) Apply(req *httpmsg.Request, t sender.Target) (*httpmsg.Req
 	}
 	if m.Host != "" {
 		t.Host = m.Host
-		r.Headers = r.Headers.Set("Host", m.Host)
+		if httpmsg.IsHTTP2(r.Proto) && r.Headers.Has(":authority") {
+			r.Headers = r.Headers.Set(":authority", m.Host)
+		} else {
+			r.Headers = r.Headers.Set("Host", m.Host)
+		}
 	}
 	if m.TLS != nil {
 		t.TLS = *m.TLS

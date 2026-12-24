@@ -272,3 +272,40 @@ func TestUpgradeFromV03(t *testing.T) {
 		s.Close()
 	}
 }
+
+// A v0.4 database gains the protocol columns; existing flows get the version
+// from their request line (they were HTTP/1.x on both sides).
+func TestUpgradeFromV04RecordsProtocols(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "h.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(schema + schemaV4 + schemaV5 + fmt.Sprintf("PRAGMA user_version = %d;", versionV4)); err != nil {
+		t.Fatal(err)
+	}
+	for i, req := range []string{"GET /a HTTP/1.1\r\nHost: x\r\n\r\n", "GET /b HTTP/1.0\r\n\r\n", "garbage"} {
+		db.Exec(`INSERT INTO flows(ts,source,scheme,host,port,method,path,status) VALUES(1,'proxy','http','x',80,'GET','/',200)`)
+		db.Exec(`INSERT INTO flow_bodies(id,request) VALUES(?,?)`, i+1, []byte(req))
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for id, want := range map[int64]string{1: "HTTP/1.1", 2: "HTTP/1.0", 3: ""} {
+		f, err := s.Get(ctx, id)
+		if err != nil || f.ClientProto != want || f.UpstreamProto != want {
+			t.Fatalf("flow %d: %v client=%q upstream=%q, want %q", id, err, f.ClientProto, f.UpstreamProto, want)
+		}
+	}
+	f := &Flow{Time: time.Now(), Source: "proxy", Scheme: "https", Host: "y", Port: 443, Method: "GET", Path: "/", ClientProto: "HTTP/2", UpstreamProto: "HTTP/1.1"}
+	if err := s.Insert(ctx, f); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Get(ctx, f.ID)
+	if got.ClientProto != "HTTP/2" || got.UpstreamProto != "HTTP/1.1" {
+		t.Fatalf("round trip: %q %q", got.ClientProto, got.UpstreamProto)
+	}
+}

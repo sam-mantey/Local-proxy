@@ -10,6 +10,7 @@ Burp Suite, a browser-hosted UI, or a JVM.
 * **Repeater**: tabbed request editor, response history per tab, line diff between responses
 * **Inspector**: structured, editable view of every request and response (parameters, headers, cookies, JSON/XML/form/multipart bodies) kept in sync with the raw message, with URL/Base64/HTML encoding and decoding
 * **MCP server**: lets Claude, Cursor and other agents inspect traffic, replay or modify requests, drive interception, and analyse responses
+* **Configuration files**: load settings and scope from a file at startup or while running, including Burp Suite options files
 * **Open Browser**: launches an isolated Chromium that already trusts LightProxy, so you don't have to install a CA
 * Go engine, Wails + React/TypeScript UI, a single 18 MB binary, packaged as a `.deb`
 
@@ -18,7 +19,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
 ## Install (Kali / Debian)
 
 ```bash
-sudo apt install ./dist/lightproxy_0.4.0_amd64.deb
+sudo apt install ./dist/lightproxy_0.5.0_amd64.deb
 lightproxy            # or launch "LightProxy" from the applications menu
 ```
 
@@ -195,6 +196,51 @@ headers (DNS-rebinding protection), and supports an optional bearer token.
 lightproxy-headless -proxy 127.0.0.1:8080 -mcp 127.0.0.1:9876
 lightproxy-headless -stdio      # MCP over stdio for agents that spawn the process
 ```
+
+## Configuration files
+
+A configuration file sets settings and/or the scope. Load one
+
+* **at startup**: `lightproxy --config-file FILE` (repeatable; later files
+  win), or add it under **Settings → Configuration files → Loaded at every
+  startup**;
+* **while running**: **Settings → Configuration files → Load configuration
+  file…** shows what the file would change and applies it when you confirm.
+  Running `lightproxy --config-file FILE` again while LightProxy is open loads
+  the file into the open window;
+* **headless**: `lightproxy-headless -config-file FILE` (repeatable). Send
+  `SIGHUP` to load the files again. A file that cannot be loaded stops the
+  start. `-proxy` and `-mcp` win over files.
+
+**Save configuration file…** writes the current settings and scope. Files may
+be partial — only what is in the file changes:
+
+```json
+{
+  "lightproxy_config": 1,
+  "settings": { "upstreamProxy": "socks5://127.0.0.1:9050", "http2": false,
+                "passthrough": ["*.mozilla.org"] },
+  "scope": { "mode": "replace", "rules": [
+    { "mode": "include", "type": "host",   "pattern": "*.example.com" },
+    { "mode": "exclude", "type": "prefix", "pattern": "https://example.com/logout" }
+  ] }
+}
+```
+
+`settings` uses the names in `~/.config/lightproxy/settings.json`. Scope
+`mode` is `replace` (default) or `merge`; rule types are `host`, `prefix`,
+`exact` and `regex`. A file is validated first and applied completely or not
+at all. Loaded settings are saved, like changes made in Settings. The
+intercept on/off switches cannot be set from a file, and saved files leave
+out the MCP token.
+
+**Burp Suite files.** Project and user options saved from Burp (JSON) can be
+loaded the same way. Imported: the target scope (simple and advanced mode;
+replaces the current scope), TLS pass-through hosts (added) and the upstream
+HTTP or SOCKS proxy. Empty sections change nothing, Burp's proxy listeners
+are not imported (LightProxy keeps its own listen address), and everything
+that was not used is listed after loading. Advanced-mode scope expressions
+must be valid RE2 (no look-ahead or back-references).
 
 ## Data
 

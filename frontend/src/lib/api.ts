@@ -1,7 +1,7 @@
 // Typed access to the Go backend. Wails injects window.go.main.App.* (one
 // promise-returning function per exported Go method) and window.runtime.
 import type {
-  Filter, FlowDetail, FlowSummary, HistoryPage, InterceptItem, Report, RepeaterTabData, RulePreview,
+  ConfigReport, Filter, FlowDetail, FlowSummary, HistoryPage, InterceptItem, Report, RepeaterTabData, RulePreview,
   ScopeChange, ScopeCheck, ScopeRule, SendRequest, SendResult, Settings, SiteMapWire, Status,
 } from './types'
 
@@ -63,6 +63,14 @@ export const api = {
   endpointFlows: (id: number) => call<FlowSummary[]>('GetEndpointFlows', id),
   deleteEndpoints: (ids: number[]) => call<void>('DeleteEndpoints', ids),
   clearSiteMap: () => call<boolean>('ClearSiteMap'),
+  /** Pick, preview, confirm and apply a configuration file; null if cancelled. */
+  loadConfigFile: () => call<ConfigReport | null>('LoadConfigFile'),
+  /** Save settings and scope to a file; '' if cancelled. */
+  saveConfigFile: () => call<string>('SaveConfigFile'),
+  configReports: () => call<ConfigReport[]>('GetConfigReports'),
+  /** path '' opens a file dialog. Returns the new startup list. */
+  addStartupConfigFile: (path: string) => call<string[] | null>('AddStartupConfigFile', path),
+  removeStartupConfigFile: (path: string) => call<string[] | null>('RemoveStartupConfigFile', path),
 }
 
 export function onEvent<T>(name: string, cb: (data: T) => void): () => void {

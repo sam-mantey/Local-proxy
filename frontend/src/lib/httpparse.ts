@@ -213,7 +213,8 @@ function parseHeaders(raw: string, p: ParsedMessage) {
       prev.line = [prev.line[0], lineEnd]
       p.warnings.push(`Header “${prev.name}” uses obsolete line folding.`)
     } else {
-      const colon = raw.indexOf(':', ls)
+      // HTTP/2 pseudo-header names (":authority") start with a colon.
+      const colon = raw.indexOf(':', raw[ls] === ':' ? ls + 1 : ls)
       if (colon < 0 || colon >= contentEnd) {
         p.headers.push({ index: index++, name: raw.slice(ls, contentEnd), value: '', nameSpan: [ls, contentEnd], valueSpan: [contentEnd, contentEnd], line: [ls, lineEnd], malformed: true })
         p.warnings.push(`Line ${index + 1} is not a header (no colon): “${raw.slice(ls, Math.min(contentEnd, ls + 40))}”.`)

@@ -135,3 +135,10 @@ test('start line attributes and selection transforms', () => {
   assert.equal(t.raw, REQ.replace('a=1', 'YT0x'))
   assert.deepEqual(t.span, [s, s + 4])
 })
+
+test('HTTP/2: host edits go to :authority, pseudo-header names are accepted', () => {
+  const h2 = 'GET / HTTP/2\r\n:scheme: https\r\n:authority: a.test\r\n\r\n'
+  assert.equal(setAttr(h2, 'request', 'host', 'b.test'), 'GET / HTTP/2\r\n:scheme: https\r\n:authority: b.test\r\n\r\n')
+  assert.equal(setHeader(h2, 'request', 0, ':scheme', 'http'), 'GET / HTTP/2\r\n:scheme: http\r\n:authority: a.test\r\n\r\n')
+  assert.throws(() => addHeader(h2, 'request', 'a:b', '1'))
+})

@@ -9,7 +9,7 @@ import {
   EditError, addHeader, addParam, defaultEncode, encodeLabel, encodeValue, removeHeader, removeParam, setAttr, setHeader,
   setParam, transformSpan, type Attr,
 } from '../lib/httpedit'
-import { fmtBytes } from '../lib/http'
+import { fmtBytes, normProto } from '../lib/http'
 import { headBounds } from '../lib/msgview'
 import type { Locate } from './MessageEditor'
 import { ChevronIcon, CloseIcon } from './Icons'
@@ -45,6 +45,27 @@ export function useInspectorLink() {
 }
 export type InspectorLink = ReturnType<typeof useInspectorLink>
 
+/** Protocol info of a recorded flow. */
+export function protocolsOfFlow(f: { source: string; clientProto: string; upstreamProto: string }): ProtocolInfo {
+  return { kind: f.source === 'proxy' ? 'proxy' : 'repeater', client: f.clientProto ?? '', upstream: f.upstreamProto ?? '' }
+}
+
+/**
+ * HTTP versions of the two connections an exchange used. A proxy can
+ * negotiate different versions with the client and with the server, so they
+ * are reported separately and never inferred from each other.
+ */
+export interface ProtocolInfo {
+  /** 'proxy': captured traffic (client → LightProxy → server). 'repeater': a request written in Repeater/MCP. */
+  kind: 'proxy' | 'repeater'
+  /** Client → LightProxy (proxy), or the version the request is written in (repeater). '' = unknown. */
+  client: string
+  /** LightProxy → server. '' = nothing sent (yet), or unknown. */
+  upstream: string
+  /** For messages not sent yet: the upstream version is what it will be sent as. */
+  pending?: boolean
+}
+
 interface Props {
   request?: InspectorSide | null
   response?: InspectorSide | null
@@ -54,12 +75,14 @@ interface Props {
   onClose: () => void
   /** Explains why messages are read-only here, e.g. in HTTP History. */
   readOnlyHint?: string
+  /** Connection-level HTTP versions (not derivable from the message text alone). */
+  protocols?: ProtocolInfo | null
 }
 
 const SECTION_DEFAULTS: Record<string, boolean> = {
   sel: true, 'request:attrs': true, 'request:query': true, 'request:body-params': true, 'request:cookies': true,
   'request:headers': true, 'request:body': false, 'response:attrs': true, 'response:headers': true,
-  'response:cookies': true, 'response:body': true,
+  'response:cookies': true, 'response:body': true, conn: true,
 }
 
 interface Editing {
@@ -72,7 +95,7 @@ interface Editing {
 }
 
 /** Structured view of the selected request and response, with editing for editable messages. */
-export function Inspector({ request, response, link, messageKey, onClose, readOnlyHint }: Props) {
+export function Inspector({ request, response, link, messageKey, onClose, readOnlyHint, protocols }: Props) {
   const { toast } = useApp()
   const [open, setOpen] = useState<Record<string, boolean>>(() => ({ ...SECTION_DEFAULTS, ...getPref<Record<string, boolean>>('inspector.sections', {}) }))
   const [editing, setEditing] = useState<Editing | null>(null)
@@ -180,8 +203,9 @@ export function Inspector({ request, response, link, messageKey, onClose, readOn
             }} />
         )}
         {!request && !response && <div className="empty">Select a request to inspect it.</div>}
+        {protocols && (request || response) && <ConnectionSection info={protocols} req={req} resp={resp} ctx={ctx} />}
         {request && (request.raw === null ? null : req ? <RequestSections side={request} p={req} ctx={ctx} /> : null)}
-        {response && (response.raw === null ? null : resp ? <ResponseSections side={response} p={resp} ctx={ctx} /> : null)}
+        {response && (response.raw === null ? null : resp ? <ResponseSections side={response} p={resp} ctx={ctx} protocols={protocols} /> : null)}
       </div>
     </div>
   )
@@ -243,17 +267,59 @@ function Section({ id, title, count, ctx, actions, children, empty, hot }: {
   )
 }
 
+// ---------- connection ----------
+
+const UNKNOWN_PROTO = 'not recorded'
+
+/** The HTTP version of each connection, and whether LightProxy translated between them. */
+function ConnectionSection({ info, req, resp, ctx }: { info: ProtocolInfo; req: ParsedMessage | null; resp: ParsedMessage | null; ctx: Ctx }) {
+  const reqText = normProto(req?.proto?.text)
+  const respText = normProto(resp?.proto?.text)
+  const client = info.client || ''
+  const upstream = info.upstream || ''
+  const translated = !!client && !!upstream && client !== upstream
+  const rows: [string, string, string?][] = info.kind === 'proxy'
+    ? [
+        ['Client → LightProxy', client || UNKNOWN_PROTO],
+        [info.pending ? 'LightProxy → server (will use)' : 'LightProxy → server', upstream || (info.pending ? '' : 'not sent')],
+      ]
+    : [
+        ['Request written as', reqText || client || UNKNOWN_PROTO],
+        [info.pending ? 'Will be sent as' : 'Sent to server as', upstream || (info.pending ? '' : 'not sent')],
+      ]
+  if (respText) rows.push(['Server responded with', respText])
+  return (
+    <Section id="conn" title="Connection" ctx={ctx}>
+      <table className="insp-kv conn">
+        <tbody>{rows.filter((r) => r[1]).map(([k, v]) => <tr key={k}><th>{k}</th><td className="mono">{v}</td></tr>)}</tbody>
+      </table>
+      {translated && (
+        <div className="insp-hint conn-note">
+          {info.kind === 'proxy'
+            ? <>LightProxy {info.pending ? 'will translate' : 'translated'} this {client} request to {upstream} for the server (its upstream connections use HTTP/1.1).
+                The request is shown as the client sent it{resp ? ', the response as the server sent it' : ''}.</>
+            : <>LightProxy's upstream connections use HTTP/1.1, so this {client} request {info.pending ? 'will be' : 'was'} translated to {upstream}: pseudo-headers removed, :authority sent as Host, cookies joined.</>}
+        </div>
+      )}
+      {info.kind === 'proxy' && !client && <div className="insp-hint conn-note">This flow was recorded without connection details.</div>}
+    </Section>
+  )
+}
+
 // ---------- request ----------
 
 function RequestSections({ side, p, ctx }: { side: InspectorSide; p: ParsedMessage; ctx: Ctx }) {
   const editable = !!side.onChange
   const s: Side = 'request'
-  const host = header(p, 'host')
+  // HTTP/2 names the target with :authority and :scheme instead of Host.
+  const isH2 = normProto(p.proto?.text) === 'HTTP/2'
+  const host = header(p, 'host') ?? header(p, ':authority')
+  const pseudoScheme = header(p, ':scheme')
   const url = useMemo(() => {
     const t = p.target?.text ?? ''
     if (/^https?:\/\//i.test(t)) return t
-    return host ? `${side.scheme ?? 'http'}://${host.value}${t}` : ''
-  }, [p, host, side.scheme])
+    return host ? `${pseudoScheme?.value ?? side.scheme ?? 'http'}://${host.value}${t}` : ''
+  }, [p, host, pseudoScheme, side.scheme])
   const bodyKinds = [...new Set(p.bodyParams.map((x) => x.kind))]
   const bodyAdd = editable && (p.bodyInfo.format === 'none' || p.bodyInfo.format === 'form' || p.bodyInfo.format === 'json' || p.bodyInfo.format === 'multipart')
   const MAX = 500
@@ -263,10 +329,11 @@ function RequestSections({ side, p, ctx }: { side: InspectorSide; p: ParsedMessa
         <div className="insp-warn">{p.warnings.slice(0, 5).map((w, i) => <div key={i}>{w}</div>)}{p.warnings.length > 5 && <div>…and {p.warnings.length - 5} more</div>}</div>
       )}
       <Section id="request:attrs" title="Request attributes" ctx={ctx} hot={hot(ctx, s, ['attr:method', 'attr:target', 'attr:proto'])}>
-        <AttrRow side={s} id="attr:method" label="Method" value={p.method?.text ?? ''} span={p.method?.span ?? p.startLine} attr="method" editable={editable} ctx={ctx} />
-        <AttrRow side={s} id="attr:target" label="Path" value={p.target?.text ?? ''} span={p.target?.span ?? p.startLine} attr="target" editable={editable} ctx={ctx} />
+        <AttrRow side={s} id="attr:method" label={isH2 ? 'Method (:method)' : 'Method'} value={p.method?.text ?? ''} span={p.method?.span ?? p.startLine} attr="method" editable={editable} ctx={ctx} />
+        <AttrRow side={s} id="attr:target" label={isH2 ? 'Path (:path)' : 'Path'} value={p.target?.text ?? ''} span={p.target?.span ?? p.startLine} attr="target" editable={editable} ctx={ctx} />
         <AttrRow side={s} id="attr:proto" label="Protocol" value={p.proto?.text ?? ''} span={p.proto?.span ?? p.startLine} attr="proto" editable={editable} ctx={ctx} />
-        <AttrRow side={s} id={host ? `h:${host.index}` : 'attr:host'} label="Host" value={host?.value ?? ''} span={host ? [host.line[0], host.valueSpan[1]] : p.startLine} attr="host" editable={editable} ctx={ctx} />
+        {pseudoScheme && <AttrRow side={s} id={`h:${pseudoScheme.index}`} label="Scheme (:scheme)" value={pseudoScheme.value} span={[pseudoScheme.line[0], pseudoScheme.valueSpan[1]]} editable={false} ctx={ctx} />}
+        <AttrRow side={s} id={host ? `h:${host.index}` : 'attr:host'} label={host?.name === ':authority' ? 'Authority (:authority)' : 'Host'} value={host?.value ?? ''} span={host ? [host.line[0], host.valueSpan[1]] : p.startLine} attr="host" editable={editable} ctx={ctx} />
         {url && <AttrRow side={s} id="attr:url" label="URL" value={url} span={p.target?.span ?? p.startLine} editable={false} ctx={ctx} />}
       </Section>
       <Section id="request:query" title="Query parameters" count={p.query.length} ctx={ctx} empty="No query string." hot={hot(ctx, s, p.query.map((x) => x.id))}
@@ -299,16 +366,20 @@ function RequestSections({ side, p, ctx }: { side: InspectorSide; p: ParsedMessa
 
 // ---------- response ----------
 
-function ResponseSections({ side, p, ctx }: { side: InspectorSide; p: ParsedMessage; ctx: Ctx }) {
+function ResponseSections({ side, p, ctx, protocols }: { side: InspectorSide; p: ParsedMessage; ctx: Ctx; protocols?: ProtocolInfo | null }) {
   const editable = !!side.onChange
   const s: Side = 'response'
+  // The response text is as the server sent it; say so when the client got it over another version.
+  const fromServer = normProto(p.proto?.text)
+  const delivered = protocols?.kind === 'proxy' && protocols.client && fromServer && protocols.client !== fromServer ? protocols.client : ''
   return (
     <>
       {p.warnings.length > 0 && <div className="insp-warn">{p.warnings.slice(0, 5).map((w, i) => <div key={i}>{w}</div>)}</div>}
       <Section id="response:attrs" title="Response attributes" ctx={ctx} hot={hot(ctx, s, ['attr:status', 'attr:reason', 'attr:proto'])}>
         <AttrRow side={s} id="attr:status" label="Status code" value={p.status?.text ?? ''} span={p.status?.span ?? p.startLine} attr="status" editable={editable} ctx={ctx} />
         <AttrRow side={s} id="attr:reason" label="Reason phrase" value={p.reason?.text ?? ''} span={p.reason?.span ?? p.startLine} attr="reason" editable={editable} ctx={ctx} />
-        <AttrRow side={s} id="attr:proto" label="HTTP version" value={p.proto?.text ?? ''} span={p.proto?.span ?? p.startLine} attr="proto" editable={editable} ctx={ctx} />
+        <AttrRow side={s} id="attr:proto" label={delivered ? 'HTTP version (from server)' : 'HTTP version'} value={p.proto?.text ?? ''} span={p.proto?.span ?? p.startLine} attr="proto" editable={editable} ctx={ctx} />
+        {delivered && <AttrRow side={s} id="attr:delivered" label="Delivered to client as" value={delivered} span={p.proto?.span ?? p.startLine} editable={false} ctx={ctx} />}
       </Section>
       <HeadersSection side={s} p={p} editable={editable} ctx={ctx} />
       <Section id="response:cookies" title="Response cookies" count={p.setCookies.length} ctx={ctx} empty="No Set-Cookie headers." hot={hot(ctx, s, p.setCookies.map((c) => c.id))}>

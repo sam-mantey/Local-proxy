@@ -40,6 +40,12 @@ type Item struct {
 	Status  int       `json:"status,omitempty"` // responses only
 	Raw     string    `json:"raw"`
 	Request string    `json:"request,omitempty"` // for responses: the request that produced it
+	// ClientProto is the HTTP version between the client and LightProxy;
+	// UpstreamProto the one LightProxy uses (or used) towards the server.
+	// For a request they differ when it will be translated (HTTP/2 client,
+	// HTTP/1.1 upstream); a response's Raw is as the server sent it.
+	ClientProto   string `json:"clientProto"`
+	UpstreamProto string `json:"upstreamProto"`
 
 	done chan Decision
 }

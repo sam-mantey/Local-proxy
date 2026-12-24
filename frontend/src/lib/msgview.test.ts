@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { applyViewEdit, prettyView, rawToView, rawView, spliceView, viewToRaw, type View } from './msgview.ts'
+import { protoOfRaw, targetFromRaw } from './http.ts'
 
 const REQ = 'POST /api HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n\r\n{"a":1,"b":[true,"x\\"y"],"c":{}}'
 
@@ -118,4 +119,13 @@ test('random edits through the view always equal the same edits on LF text', () 
     assert.equal(raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n'), expected, `step ${n}`)
     assert.equal(rawView(raw).text, expected)
   }
+})
+
+test('protocol helpers read the start line, never guess', () => {
+  assert.equal(protoOfRaw('GET / HTTP/2\r\n:scheme: https\r\n\r\n'), 'HTTP/2')
+  assert.equal(protoOfRaw('GET / HTTP/1.0\n\n'), 'HTTP/1.0')
+  assert.equal(protoOfRaw('HTTP/1.1 200 OK\r\n\r\n'), 'HTTP/1.1')
+  assert.equal(protoOfRaw('HTTP/2.0 204\r\n\r\n'), 'HTTP/2')
+  assert.equal(protoOfRaw('GET /'), '')
+  assert.deepEqual(targetFromRaw('GET / HTTP/2\n:authority: ex.test:8443\n\n', true), { host: 'ex.test', port: 8443 })
 })

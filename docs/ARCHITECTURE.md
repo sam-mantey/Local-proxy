@@ -19,11 +19,11 @@ history store, the MCP server and (in the desktop build) a Wails/WebKitGTK UI.
 
 | Package               | Responsibility |
 |-----------------------|----------------|
-| `internal/httpmsg`    | Order- and case-preserving HTTP/1.x parser/serialiser for raw requests/responses (chunked, CL, read-to-close), body decoding (gzip/deflate/br/zstd), query/form/cookie param extraction. |
+| `internal/httpmsg`    | Order- and case-preserving HTTP/1.x parser/serialiser for raw requests/responses (chunked, CL, read-to-close), the HTTP/2 text form and its HTTP/1.1 translation (`proto.go`), body decoding (gzip/deflate/br/zstd), query/form/cookie param extraction. |
 | `internal/ca`         | Root CA generation/persistence and on-the-fly leaf certificates (ECDSA P-256, cached per host). |
 | `internal/sender`     | Sends raw request bytes to `host:port` over TCP/TLS with a keep-alive connection pool and optional upstream HTTP proxy. Used by the proxy, Repeater and MCP — what you edit is exactly what is sent. |
 | `internal/intercept`  | Thread-safe queue of paused requests/responses. Proxy goroutines block on a decision (forward / forward-edited / drop). |
-| `internal/proxy`      | Listener, CONNECT handling, TLS MITM (TLS sniffing so non-TLS tunnels pass), WebSocket passthrough, streaming of large/SSE bodies, built-in `http://lightproxy/` CA download page. |
+| `internal/proxy`      | Listener, CONNECT handling, TLS MITM (TLS sniffing so non-TLS tunnels pass), HTTP/2 towards clients (`h2.go`), WebSocket passthrough, streaming of large/SSE bodies, built-in `http://lightproxy/` CA download page. |
 | `internal/store`      | SQLite (pure Go, `modernc.org/sqlite`, WAL) flow history. Metadata lives in `flows`, raw messages in `flow_bodies`, so filtering, sorting and counting never read body pages. `Filter` builds the WHERE/ORDER BY for the History view and MCP; a `regexp()` SQL function backed by Go's RE2 engine powers regex search. Schema upgrades are transactional (`PRAGMA user_version`). |
 | `internal/scope`      | Scope rules (host, URL prefix, exact URL, regex; include/exclude) and the matcher every scope decision goes through: interception, History's `in_scope()` SQL function, the Site Map and MCP. |
 | `internal/uiprefs`    | Desktop UI preferences (history filter, table layout, split positions, window geometry) in `ui.json`. |
@@ -37,11 +37,10 @@ history store, the MCP server and (in the desktop build) a Wails/WebKitGTK UI.
 
 ## Key design decisions
 
-* **Raw-first HTTP model.** Flows are stored and edited as raw HTTP/1.1 bytes,
+* **Raw-first HTTP model.** Flows are stored and edited as raw message text,
   with header order and case preserved. Go's `net/http` canonicalises headers,
   so the proxy uses its own small parser and sender instead.
-* **HTTP/1.1 to the browser.** The MITM TLS endpoint advertises only
-  `http/1.1` via ALPN, so every request is visible and editable as text.
+* **Real protocol versions, per connection.** See "HTTP versions" below.
 * **One engine, many front-ends.** The UI, MCP server and headless CLI are all
   thin adapters over `core.Engine`, which keeps the MCP and UI behaviour identical.
 * **Local-only by default.** The proxy binds to `127.0.0.1:8080`. MCP binds to
@@ -49,6 +48,79 @@ history store, the MCP server and (in the desktop build) a Wails/WebKitGTK UI.
   DNS-rebinding; an optional bearer token can be required.
 * **No CGO for SQLite.** Wails needs CGO for WebKitGTK, but keeping SQLite pure Go
   means the `.deb` only depends on GTK3 + WebKit2GTK 4.1 at runtime.
+
+## HTTP versions
+
+A proxy has two connections per exchange and may speak a different HTTP
+version on each, so LightProxy records them separately and never infers one
+from the other:
+
+* `flows.client_proto` — client → LightProxy. For proxy traffic this is what
+  was negotiated: `HTTP/2` when the MITM TLS handshake selected ALPN `h2` (or
+  the client sent the cleartext HTTP/2 preface), otherwise the version in the
+  client's HTTP/1.x request line (`HTTP/1.1`, `HTTP/1.0`). For Repeater/MCP it
+  is the version the request was written in.
+* `flows.upstream_proto` — LightProxy → server: the request line actually sent.
+* The response's own version is its status line, kept as the server sent it.
+
+**HTTP/2 to clients** (Settings → "Offer HTTP/2 to clients", on by default).
+`internal/proxy/h2.go` terminates the client's HTTP/2 connection with the
+`x/net/http2` framer and HPACK codec directly (not `net/http`'s server, whose
+header map would lose field order). Each stream is stored in a text form that
+keeps what HTTP/2 sent instead of pretending it was HTTP/1.1:
+
+```
+POST /api?x=1 HTTP/2           ← :method, :path, negotiated version
+:scheme: https                 ← remaining pseudo-headers, wire order
+:authority: example.com        ← not rewritten into Host
+content-type: application/json ← regular fields, wire order (lower-case)
+```
+
+The same form is shown in Proxy, History, Target and Inspector (which lists
+the pseudo-headers under Request attributes) and opens in Repeater unchanged.
+
+**Upstream is HTTP/1.1.** The sender offers only `http/1.1`. HTTP/2 requests
+are translated by `Request.ToHTTP1` for the copy that goes out (pseudo-headers
+removed, `:authority` → `Host` unless one is present, split `cookie` fields
+joined, `content-length` added when needed); the captured request is never
+replaced by the translation. Responses are translated the other way for the
+client (`:status`, lower-case names, connection-level fields dropped). The UI
+marks translated exchanges (`HTTP/2 → HTTP/1.1` chips, the Inspector's
+Connection section) and Repeater can show the exact bytes sent. Fields the
+user deliberately adds to an HTTP/2 request (e.g. `transfer-encoding`) are
+forwarded as written, which allows H2→H1 downgrade testing.
+
+**HTTP/3** is not used through LightProxy: it runs over QUIC (UDP), and
+clients do not send it through an HTTP CONNECT proxy — they fall back to
+HTTP/2 or HTTP/1.1, which is then what LightProxy records.
+
+Flows recorded before these columns existed were HTTP/1.x on both sides (the
+request line was forwarded unchanged); the schema upgrade fills both columns
+from the stored request line.
+
+## Configuration files
+
+`internal/core/config.go`. A file is turned into a *plan* (new settings, new
+scope rules, a report of changes and unused parts) by `planConfig`, which
+changes nothing; the UI shows the plan's report as a preview, and
+`Engine.LoadConfigFile` re-plans against the then-current state and applies
+it through the normal `UpdateSettings` / `SetScopeRules` paths, so a loaded
+file behaves exactly like the same edits made in the UI (persisted, events
+emitted, listener restarted if needed). Every load, also a failed one, is kept
+as a `ConfigReport` (`Engine.ConfigReports`, `config` event).
+
+* Native format: `{"lightproxy_config": 1, "settings": {…}, "scope": {…}}`.
+  Settings are overlaid key by key, so files can be partial.
+  `interceptRequests/Responses`, the legacy `scope` list and
+  `startupConfigFiles` cannot be set from a file.
+* Burp Suite options files are recognised by their top-level keys and mapped
+  by `planBurp`: `target.scope`, `proxy.ssl_pass_through`,
+  `{project,user}_options.connections.{upstream_proxy,socks_proxy}`. Advanced
+  scope rules (separate protocol/host/port/file regexes) become one URL regex.
+* Startup: `Settings.StartupConfigFiles`, then `--config-file` arguments
+  (`Engine.LoadStartupConfigs`), before the proxy starts. The desktop app's
+  single-instance hook passes `--config-file` from a second launch to the
+  running instance; the headless binary reloads on SIGHUP.
 
 ## Data locations
 
@@ -75,7 +147,7 @@ panes stack vertically and toolbars wrap.
 6. **Target** — Site Map from proxy traffic and include/exclude scope rules (done in v0.3).
 7. **Inspector** — structured, editable request/response view synced with Raw/Pretty editors (done in v0.4).
 8. **Later** — match-and-replace rules, WebSocket history,
-   HTTP/2 upstream, project files, Intruder-style fuzzing, SOCKS upstream.
+   HTTP/2 upstream (the client side is done), project files, Intruder-style fuzzing, SOCKS upstream.
 
 ## Target (Site Map and scope)
 

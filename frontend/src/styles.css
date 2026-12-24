@@ -681,3 +681,22 @@ table.insp-kv.attrs th { padding-left: 0; }
 .tvalue-i { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #a5d6a7; }
 .tsum-i { color: var(--muted); font-size: 10.5px; }
 .tmore { display: block; }
+
+/* HTTP versions: per-connection info in the Inspector and chips in titles. */
+table.insp-kv.conn th { padding-left: 10px; }
+.insp-hint.conn-note { border-bottom: none; margin: 2px 8px 6px; padding: 4px 8px; border-radius: 3px; }
+.proto-chip { display: inline-block; margin-left: 6px; padding: 0 5px; border: 1px solid var(--line); border-radius: 3px; font-family: var(--mono); font-size: 10.5px; line-height: 16px; color: var(--fg2); vertical-align: middle; white-space: nowrap; }
+.proto-chip.h2 { color: var(--accent, #6aa9ff); border-color: currentColor; }
+.proto-chip.xlat { border-style: dashed; }
+
+/* Settings → Configuration files */
+.cfg-file code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.cfg-report { border: 1px solid var(--line); border-radius: 4px; background: var(--bg); }
+.cfg-report.bad { border-color: rgba(240, 90, 90, 0.5); }
+.cfg-report summary { display: flex; align-items: center; gap: 8px; padding: 5px 8px; cursor: pointer; min-width: 0; }
+.cfg-report summary .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.cfg-report .tag { margin-left: 0; }
+.cfg-line { padding: 2px 10px 2px 26px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere; user-select: text; }
+.cfg-line:last-child { padding-bottom: 6px; }
+.cfg-line.warn { color: var(--warn); }
+.cfg-line.err { color: #f07070; }

@@ -40,7 +40,7 @@ func NewServer(e *core.Engine) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{Name: "find_in_flows", Description: "Search recent flows with a regular expression and return matching snippets (e.g. find tokens, IDs, error messages).", Annotations: ro}, t.findInFlows)
 	mcp.AddTool(s, &mcp.Tool{Name: "analyze_flow", Description: "Run passive security checks on a flow: security headers, cookie flags, CORS, reflected parameters, error/stack-trace leakage, secrets, technologies.", Annotations: ro}, t.analyzeFlow)
 	mcp.AddTool(s, &mcp.Tool{Name: "compare_flows", Description: "Compare the responses of two flows: status, length, header differences and a line diff of the bodies.", Annotations: ro}, t.compareFlows)
-	mcp.AddTool(s, &mcp.Tool{Name: "send_request", Description: "Send a raw HTTP/1.1 request (Repeater). Line endings may be \\n. The result is recorded in history.", Annotations: open}, t.sendRequest)
+	mcp.AddTool(s, &mcp.Tool{Name: "send_request", Description: "Send a raw request (Repeater). Line endings may be \\n. HTTP/1.x requests are sent as written; an HTTP/2 request (start line ending in HTTP/2, pseudo-headers such as :authority as header lines) is translated to HTTP/1.1 for the server, and the result says so. The result is recorded in history.", Annotations: open}, t.sendRequest)
 	mcp.AddTool(s, &mcp.Tool{Name: "replay_flow", Description: "Resend a captured flow, optionally changing method, path, headers, body or target. The result is recorded in history.", Annotations: open}, t.replayFlow)
 	mcp.AddTool(s, &mcp.Tool{Name: "open_in_repeater", Description: "Open a request in a new Repeater tab in the LightProxy UI, from a flow id or raw request.", Annotations: &mcp.ToolAnnotations{DestructiveHint: &f}}, t.openInRepeater)
 	mcp.AddTool(s, &mcp.Tool{Name: "annotate_flow", Description: "Set a highlight colour (red, orange, yellow, green, blue, purple or empty) and notes on a flow.", Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, IdempotentHint: true}}, t.annotate)
@@ -113,12 +113,15 @@ type flowRow struct {
 	Notes      string `json:"notes,omitempty"`
 	Highlight  string `json:"highlight,omitempty"`
 	Edited     bool   `json:"edited,omitempty"`
+	// HTTP versions: client ↔ LightProxy, and LightProxy ↔ server.
+	ClientProto   string `json:"clientProto,omitempty"`
+	UpstreamProto string `json:"upstreamProto,omitempty"`
 }
 
 func rowOf(f core.FlowSummary) flowRow {
 	return flowRow{ID: f.ID, Method: f.Method, URL: f.URL, Status: f.Status, MIME: f.MIME, RespLen: f.RespLen,
 		DurationMs: f.DurationMs, Source: f.Source, Time: f.Time.Format("2006-01-02 15:04:05"), Error: f.Error,
-		Notes: f.Notes, Highlight: f.Highlight, Edited: f.Edited}
+		Notes: f.Notes, Highlight: f.Highlight, Edited: f.Edited, ClientProto: f.ClientProto, UpstreamProto: f.UpstreamProto}
 }
 
 func (t *tools) listHistory(ctx context.Context, _ *mcp.CallToolRequest, in listHistoryIn) (*mcp.CallToolResult, any, error) {
@@ -331,7 +334,16 @@ func (t *tools) sendResult(r core.SendResult, maxBody int) (*mcp.CallToolResult,
 	if maxBody <= 0 {
 		maxBody = 20000
 	}
-	out := map[string]any{"flowId": r.FlowID, "status": r.Status, "durationMs": r.DurationMs}
+	out := map[string]any{"flowId": r.FlowID, "status": r.Status, "durationMs": r.DurationMs,
+		"requestProto": r.RequestProto, "sentProto": r.SentProto}
+	if r.ResponseProto != "" {
+		out["responseProto"] = r.ResponseProto
+	}
+	if r.RequestProto != r.SentProto {
+		// Say so explicitly: the request as written is not what went out.
+		out["sent"], _ = truncate(r.Sent, maxBody)
+		out["note"] = "LightProxy's upstream connections are HTTP/1.1, so the " + r.RequestProto + " request was translated (see sent)"
+	}
 	if r.Error != "" {
 		out["error"] = r.Error
 	}
